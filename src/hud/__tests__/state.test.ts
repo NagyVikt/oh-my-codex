@@ -73,56 +73,96 @@ async function writeGuardexFinishEvents(cwd: string, runId: string, events: unkn
   await writeFile(join(runDir, `${runId}.jsonl`), `${events.map(event => JSON.stringify(event)).join('\n')}\n`);
 }
 
+function addLinkedWorktree(cwd: string): string {
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, stdio: 'ignore' });
+  git('init', '-q');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init', '--allow-empty');
+  const linked = join(cwd, 'linked checkout');
+  git('worktree', 'add', '--detach', linked);
+  return linked;
+}
+
 describe('readGuardexFinishState', () => {
-  it('reads the latest non-pending phase from a live finish process', async () => {
-    await withTempRepo('omx-hud-guardex-finish-', async (cwd) => {
+  it('shows a fresh pending-only run at 0/8 and hides it after 20 minutes without updates', async () => {
+    await withTempRepo('omx-hud-guardex-pending-', async (cwd) => {
       const runId = `finish-test-${process.pid}-12345678`;
       const timestamp = new Date().toISOString();
       await writeGuardexFinishEvents(cwd, runId, [
         { schemaVersion: 1, runId, timestamp, stage: 'cleanup', state: 'pending', index: 8, total: 8, label: 'Cleanup' },
-        { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
       ]);
 
       assert.deepEqual(await readGuardexFinishState(cwd), {
-        active: true,
-        stage: 'review',
-        state: 'running',
-        index: 4,
-        total: 8,
-        label: 'AI review',
-        updatedAt: timestamp,
+        stages: { cleanup: 'pending' },
+        status: 'running',
       });
       assert.equal((await readAllState(cwd)).guardexFinish, null);
       const enabledConfig = normalizeHudConfig({ guardex: { enabled: true } });
-      assert.equal((await readAllState(cwd, enabledConfig)).guardexFinish?.stage, 'review');
+      const hud = renderHud(await readAllState(cwd, enabledConfig), enabledConfig.preset);
+      assert.equal(stripSgr(hud).split('\n').at(-1), 'GX 0/8  [○○○○○○○○]');
+
+      const stale = new Date(Date.now() - 21 * 60_000);
+      await utimes(join(cwd, '.omx', 'state', 'finish-runs', `${runId}.jsonl`), stale, stale);
+      assert.equal(await readGuardexFinishState(cwd), null);
     });
   });
 
-  it('hides a finish run after its terminal cleanup event', async () => {
-    await withTempRepo('omx-hud-guardex-finished-', async (cwd) => {
-      const runId = `finish-test-${process.pid}-12345678`;
-      await writeGuardexFinishEvents(cwd, runId, [
-        { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'cleanup', state: 'finished', index: 8, total: 8, label: 'Cleanup' },
-      ]);
+  it('lingers for three minutes after a completed or failed run even after the process exits', async () => {
+    await withTempRepo('omx-hud-guardex-linger-', async (cwd) => {
+      const runId = 'finish-test-2147483647-12345678';
+      const terminalRuns = [
+        { status: 'merged', stages: { merge: 'complete', cleanup: 'finished' }, events: [
+          { stage: 'merge', state: 'complete' },
+          { stage: 'cleanup', state: 'finished' },
+        ] },
+        { status: 'closed', stages: { merge: 'skipped', cleanup: 'skipped' }, events: [
+          { stage: 'merge', state: 'skipped' },
+          { stage: 'cleanup', state: 'skipped' },
+        ] },
+        { status: 'failed', stages: { preflight: 'failed', review: 'failed', cleanup: 'complete' }, events: [
+          { stage: 'preflight', state: 'failed' },
+          { stage: 'review', state: 'running', kind: 'guard-failure' },
+          { stage: 'cleanup', state: 'complete' },
+        ] },
+      ];
+      for (const { status, stages, events } of terminalRuns) {
+        const recent = new Date(Date.now() - 2 * 60_000).toISOString();
+        await writeGuardexFinishEvents(cwd, runId, events.map(event => ({ schemaVersion: 1, runId, timestamp: recent, ...event })));
+        assert.deepEqual(await readGuardexFinishState(cwd), { stages, status });
 
-      assert.equal(await readGuardexFinishState(cwd), null);
+        const pastLinger = new Date(Date.now() - 4 * 60_000).toISOString();
+        await writeGuardexFinishEvents(cwd, runId, events.map(event => ({ schemaVersion: 1, runId, timestamp: pastLinger, ...event })));
+        assert.equal(await readGuardexFinishState(cwd), null);
+      }
+    });
+  });
+
+  it('shows both running stages and uses the last transition for each stage', async () => {
+    await withTempRepo('omx-hud-guardex-parallel-', async (cwd) => {
+      const runId = `finish-test-${process.pid}-12345678`;
+      const event = { schemaVersion: 1, runId, timestamp: new Date().toISOString() };
+      await writeGuardexFinishEvents(cwd, runId, [
+        { ...event, stage: 'prepare', state: 'running' },
+        { ...event, stage: 'prepare', state: 'complete' },
+        { ...event, stage: 'preflight', state: 'finished' },
+        { ...event, stage: 'autofix', state: 'running' },
+        { ...event, stage: 'review', state: 'running' },
+      ]);
+      const config = normalizeHudConfig({ guardex: { enabled: true } });
+      const hud = renderHud(await readAllState(cwd, config), config.preset);
+      assert.equal(stripSgr(hud).split('\n').at(-1), 'GX 2/8  [●●○▶▶○○○]  Review + Autofix');
     });
   });
 
   it('reads shared finish events from a linked checkout', async () => {
     await withTempRepo('omx-hud-guardex-linked-', async (cwd) => {
-      const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd });
-      git('init', '-q');
-      git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init', '--allow-empty');
-      const linked = join(cwd, 'linked checkout');
-      git('worktree', 'add', '--detach', linked);
+      const linked = addLinkedWorktree(cwd);
       const runId = `finish-test-${process.pid}-12345678`;
       const timestamp = new Date().toISOString();
       await writeGuardexFinishEvents(cwd, runId, [
         { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
       ]);
 
-      assert.equal((await readGuardexFinishState(linked))?.stage, 'review');
+      assert.equal((await readGuardexFinishState(linked))?.stages.review, 'running');
     });
   });
 
@@ -136,7 +176,7 @@ describe('readGuardexFinishState', () => {
         '{"schemaVersion":1,"stage":',
       ].join('\n'));
 
-      assert.equal((await readGuardexFinishState(cwd))?.stage, 'ci');
+      assert.equal((await readGuardexFinishState(cwd))?.stages.ci, 'running');
     });
   });
 
@@ -170,7 +210,7 @@ describe('readGuardexFinishState', () => {
         },
       });
 
-      assert.equal(state?.stage, 'review');
+      assert.equal(state?.stages.review, 'running');
       assert.equal(metadataReads, 32);
     });
   });
@@ -186,6 +226,31 @@ describe('readHudConfig', () => {
       await writeFile(join(cwd, '.omx', 'hud-config.json'), JSON.stringify({ guardex: { enabled: true } }));
 
       assert.equal((await readHudConfig(nested)).guardex?.enabled, true);
+    });
+  });
+
+  it('inherits the primary config in a linked worktree and gives the local config precedence', async () => {
+    await withTempRepo('omx-hud-config-linked-', async (cwd) => {
+      const linked = addLinkedWorktree(cwd);
+      const nested = join(linked, 'packages', 'app');
+      await mkdir(nested, { recursive: true });
+      const runId = `finish-test-${process.pid}-12345678`;
+      await writeGuardexFinishEvents(cwd, runId, [
+        { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'finish', state: 'started', index: 0 },
+      ]);
+      await writeFile(join(cwd, '.omx', 'hud-config.json'), JSON.stringify({ preset: 'full', guardex: { enabled: true } }));
+
+      const inherited = await readHudConfig(nested);
+      assert.equal(inherited.preset, 'full');
+      assert.equal(inherited.guardex?.enabled, true);
+      const hud = renderHud(await readAllState(nested, inherited), inherited.preset);
+      assert.equal(stripSgr(hud).split('\n').at(-1), 'GX 0/8  [○○○○○○○○]');
+
+      await mkdir(join(linked, '.omx'));
+      await writeFile(join(linked, '.omx', 'hud-config.json'), JSON.stringify({ preset: 'minimal' }));
+      const local = await readHudConfig(nested);
+      assert.equal(local.preset, 'minimal');
+      assert.equal(local.guardex?.enabled, false);
     });
   });
 });

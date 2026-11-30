@@ -136,80 +136,67 @@ describe('renderHud – gitBranch', () => {
 // ── GitGuardex finish ─────────────────────────────────────────────────────────────
 
 describe('renderHud – GitGuardex finish', () => {
-  it('explains CI waiting without color and shortens it on narrow panels in every preset', () => {
-    const ctx = {
+  it('renders the same single progress row in every preset and fits it to the available width', () => {
+    const ctx: HudRenderContext = {
       ...emptyCtx(),
       version: '0.22.25',
       gitBranch: 'gitguardex/main',
       guardexFinish: {
-        active: true as const,
-        stage: 'ci',
-        state: 'running',
-        index: 6,
-        total: 8,
-        label: 'CI checks',
-        updatedAt: new Date().toISOString(),
+        stages: { prepare: 'complete', preflight: 'finished', review: 'running', autofix: 'running' },
+        status: 'running',
       },
     };
 
     setColorEnabled(false);
     for (const preset of ['minimal', 'focused', 'full'] as const) {
-      const wide = stripSgr(renderHud(ctx, preset, { maxWidth: 96 }));
-      const narrow = stripSgr(renderHud(ctx, preset, { maxWidth: 44 }));
-      const [summary, finish, stages] = wide.split('\n');
-      assert.match(summary, /^\[OMX#0\.22\.25\].*gitguardex\/main/);
-      assert.doesNotMatch(summary, /GITGUARDEX FINISH/i);
-      assert.equal(finish, '▌ GITGUARDEX FINISH  6/8  CI · waiting for GitHub checks');
-      assert.equal(stages, '  Prep ─ Preflight ─ PR ─ Review ─ Autofix ─ ◆ CI ─ Merge ─ Cleanup');
-      assert.deepEqual(renderHud(ctx, preset, { maxWidth: 96 }).split('\n').slice(1), [finish, stages]);
-      const medium = stripSgr(renderHud(ctx, preset, { maxWidth: 60 })).split('\n');
-      assert.deepEqual(medium.slice(1), ['GX Finish · 6/8 · CI · waiting for GitHub checks']);
-      assert.match(narrow, /\nGX Finish · 6\/8 · CI: wait/u);
-      assert.doesNotMatch(narrow, /GitHub checks|[◐◓◑◒]/u);
-      const lines = narrow.split('\n');
-      assert.ok(lines.length <= 2 && lines.every(line => line.length <= 44));
-      assert.equal(stripSgr(renderHud({ ...ctx, guardexFinish: null }, preset)).split('\n').length, 1);
-      const settled = renderHud({ ...ctx, guardexFinish: { ...ctx.guardexFinish, state: 'complete' } }, preset);
-      assert.doesNotMatch(settled, /wait/);
+      const full = 'GX 2/8  [●●○▶▶○○○]  Review + Autofix';
+      assert.deepEqual(renderHud(ctx, preset, { maxWidth: full.length }).split('\n').slice(1), [full]);
+      assert.equal(renderHud(ctx, preset, { maxWidth: 26 }).split('\n').at(-1), 'GX 2/8  Review + Autofix');
+      assert.equal(renderHud(ctx, preset, { maxWidth: 20 }).split('\n').at(-1), 'GX 2/8');
+      assert.equal(renderHud({ ...ctx, guardexFinish: null }, preset).split('\n').length, 1);
     }
   });
 
-  it('advances review animation at the one-second watch cadence', () => {
-    const ctx = {
+  it('styles the progress, stage marks, and brackets', () => {
+    const row = renderHud({
       ...emptyCtx(),
       guardexFinish: {
-        active: true as const,
-        stage: 'review',
-        state: 'running',
-        index: 4,
-        total: 8,
-        label: 'AI review',
-        updatedAt: new Date().toISOString(),
+        stages: { prepare: 'complete', pr: 'skipped', review: 'running' },
+        status: 'running',
       },
-    };
-    mock.method(Date, 'now', () => 0);
-    const first = stripSgr(renderHud(ctx, 'focused'));
-    mock.restoreAll();
-    mock.method(Date, 'now', () => 1000);
-    const second = stripSgr(renderHud(ctx, 'focused'));
-
-    assert.match(first, /\n▌ GITGUARDEX FINISH  4\/8  AI review [◐◓◑◒]\n/u);
-    assert.match(second, /\n▌ GITGUARDEX FINISH  4\/8  AI review [◐◓◑◒]\n/u);
-    assert.match(first, /PR ─ ◆ Review ─ Autofix/u);
-    assert.notEqual(first, second);
+    }, 'focused').split('\n').at(-1);
+    assert.equal(stripSgr(row ?? ''), 'GX 2/8  [●○–▶○○○○]  Review');
+    assert.ok(row?.includes(`\x1b[1mGX 2/8${RESET}  ${DIM}[${RESET}${GREEN}●${RESET}${DIM}○${RESET}${DIM}–${RESET}\x1b[1m${CYAN}▶`));
+    assert.ok(row?.endsWith(`${DIM}]${RESET}  Review`));
   });
 
-  it('keeps a skipped phase readable without implying other phases passed', () => {
+  it('shows failed stages and both terminal outcomes with their exact text', () => {
+    const failed = renderHud({ ...emptyCtx(), guardexFinish: {
+      stages: { prepare: 'failed', preflight: 'failed', autofix: 'running' }, status: 'failed',
+    } }, 'focused').split('\n').at(-1) ?? '';
+    assert.equal(stripSgr(failed), 'GX megállt  [××○○▶○○○]  Előkészítés + Előtesztek');
+    assert.ok(failed.includes(`\x1b[31mGX megállt${RESET}`));
+    assert.ok(failed.includes(`\x1b[31m×${RESET}`));
+
+    const merged = renderHud({ ...emptyCtx(), guardexFinish: {
+      stages: { merge: 'complete', cleanup: 'finished' }, status: 'merged',
+    } }, 'focused').split('\n').at(-1) ?? '';
+    assert.equal(stripSgr(merged), 'GX merge kész  [○○○○○○●●]');
+    assert.ok(merged.includes(`${GREEN}GX merge kész${RESET}`));
+
+    const closed = renderHud({ ...emptyCtx(), guardexFinish: {
+      stages: { merge: 'skipped', cleanup: 'skipped' }, status: 'closed',
+    } }, 'focused').split('\n').at(-1) ?? '';
+    assert.equal(stripSgr(closed), 'GX lezárva  [○○○○○○––]');
+    assert.ok(closed.includes(`${DIM}GX lezárva${RESET}`));
+  });
+
+  it('reserves one finish row alongside workers and agents and fits a one-line HUD', () => {
     const ctx = {
       ...emptyCtx(),
       guardexFinish: {
-        active: true,
-        stage: 'autofix',
-        state: 'skipped',
-        index: 5,
-        total: 8,
-        label: 'Review autofix',
-        updatedAt: new Date().toISOString(),
+        stages: { autofix: 'skipped' },
+        status: 'running',
       },
       team: {
         active: true,
@@ -219,45 +206,19 @@ describe('renderHud – GitGuardex finish', () => {
     } satisfies HudRenderContext;
     const rows = stripSgr(renderHud(ctx, 'focused', { maxWidth: 96, maxLines: 3 })).split('\n');
     assert.equal(rows.length, 3);
-    assert.match(rows[1], /5\/8  Review autofix · skipped  ────◆───$/u);
+    assert.equal(rows[1], 'GX 1/8  [○○○○–○○○]');
     assert.match(rows[2], /worker-1/);
 
     const roomy = stripSgr(renderHud({
       ...ctx, nativeAgents: [{ name: 'scout', role: 'explore' }],
     }, 'focused', { maxWidth: 96, maxLines: 5 })).split('\n');
-    assert.equal(roomy.length, 5);
-    assert.match(roomy[2], /Review ─ ◆ Autofix ─ CI/u);
-    assert.match(roomy[3], /worker-1/);
-    assert.match(roomy[4], /scout/);
+    assert.equal(roomy.length, 4);
+    assert.equal(roomy[1], rows[1]);
+    assert.match(roomy[2], /worker-1/);
+    assert.match(roomy[3], /scout/);
 
-    const inline = stripSgr(renderHud(ctx, 'focused', { maxWidth: 64, maxLines: 1 }));
-    assert.match(inline, /GX Finish · 5\/8 · Review autofix · skipped/u);
-    assert.doesNotMatch(inline, /[\n◆]/u);
-
-    const huge: HudRenderContext = {
-      ...emptyCtx(),
-      guardexFinish: { ...ctx.guardexFinish, total: Number.MAX_SAFE_INTEGER },
-    };
-    assert.doesNotMatch(stripSgr(renderHud(huge, 'focused')), /◆/u);
-    const mismatched = { ...ctx, guardexFinish: { ...ctx.guardexFinish, stage: 'review' } };
-    assert.doesNotMatch(stripSgr(renderHud(mismatched, 'focused')), /Preflight/u);
-  });
-
-  it('does not animate a settled review phase', () => {
-    const ctx = {
-      ...emptyCtx(),
-      guardexFinish: {
-        active: true as const,
-        stage: 'review',
-        state: 'complete',
-        index: 4,
-        total: 8,
-        label: 'AI review',
-        updatedAt: new Date().toISOString(),
-      },
-    };
-
-    assert.equal(stripSgr(renderHud(ctx, 'focused')).includes('◐'), false);
+    const inline = stripSgr(renderHud({ ...ctx, team: null }, 'focused', { maxWidth: 12, maxLines: 1 }));
+    assert.equal(inline, '[OMX] GX 1/8');
   });
 });
 

@@ -33,6 +33,10 @@ export function green(text: string): string {
   return wrapColor(GREEN, text);
 }
 
+export function red(text: string): string {
+  return wrapColor(RED, text);
+}
+
 export function yellow(text: string): string {
   return wrapColor(YELLOW, text);
 }

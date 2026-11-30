@@ -120,15 +120,29 @@ export interface NativeAgentForHud {
   firstSeenAt?: string;
 }
 
-/** Active GitGuardex branch-finish progress for HUD display. */
+export const GUARDEX_FINISH_STAGES = [
+  ['prepare', 'Előkészítés'],
+  ['preflight', 'Előtesztek'],
+  ['pr', 'PR'],
+  ['review', 'Review'],
+  ['autofix', 'Autofix'],
+  ['ci', 'CI'],
+  ['merge', 'Merge'],
+  ['cleanup', 'Takarítás'],
+] as const;
+
+export const GUARDEX_FINISH_STAGE_STATES = ['pending', 'running', 'skipped', 'failed', 'complete', 'finished'] as const;
+type GuardexFinishStage = typeof GUARDEX_FINISH_STAGES[number][0];
+export type GuardexFinishStageState = typeof GUARDEX_FINISH_STAGE_STATES[number];
+
+export function isGuardexFinishStageSettled(state: GuardexFinishStageState | undefined): boolean {
+  return state === 'complete' || state === 'finished' || state === 'skipped';
+}
+
+/** Visible GitGuardex branch-finish progress. */
 export interface GuardexFinishStateForHud {
-  active: true;
-  stage: string;
-  state: string;
-  index: number;
-  total: number;
-  label: string;
-  updatedAt: string;
+  stages: Partial<Record<GuardexFinishStage, GuardexFinishStageState>>;
+  status: 'running' | 'failed' | 'merged' | 'closed';
 }
 
 /** Metrics tracked by notify hook */

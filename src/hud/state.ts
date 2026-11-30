@@ -45,7 +45,7 @@ import type {
   LateGateHudSource,
   GuardexFinishStateForHud,
 } from './types.js';
-import { DEFAULT_HUD_CONFIG } from './types.js';
+import { DEFAULT_HUD_CONFIG, GUARDEX_FINISH_STAGES, GUARDEX_FINISH_STAGE_STATES, isGuardexFinishStageSettled } from './types.js';
 
 async function readJsonFile<T>(path: string): Promise<T | null> {
   try {
@@ -89,10 +89,9 @@ function sanitizeOptionalString(value: unknown): string | undefined {
 
 const GUARDEX_FINISH_TAIL_BYTES = 64 * 1024;
 const GUARDEX_FINISH_MAX_CANDIDATES = 32;
-const GUARDEX_FINISH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
-const GUARDEX_FINISH_RUN_ID_RE = /^finish-[^-]+-(\d+)-/;
-const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-\d+-[^/]+\.jsonl$/;
-const GUARDEX_TERMINAL_STATES = new Set(['failed', 'finished']);
+const GUARDEX_FINISH_MAX_AGE_MS = 20 * 60 * 1_000;
+const GUARDEX_FINISH_LINGER_MS = 3 * 60 * 1_000;
+const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-(\d+)-[^/]+\.jsonl$/;
 
 interface GuardexFinishStateDependencies {
   statFile?: (path: string) => Promise<{ mtimeMs: number }>;
@@ -104,9 +103,7 @@ interface RawGuardexFinishEvent {
   timestamp?: unknown;
   stage?: unknown;
   state?: unknown;
-  index?: unknown;
-  total?: unknown;
-  label?: unknown;
+  kind?: unknown;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -132,70 +129,61 @@ async function readFileTail(path: string): Promise<string> {
   }
 }
 
-function normalizeGuardexFinishEvent(raw: RawGuardexFinishEvent): GuardexFinishStateForHud | null {
-  if (raw.schemaVersion !== 1) return null;
-  const runId = sanitizeOptionalString(raw.runId);
-  const timestamp = sanitizeOptionalString(raw.timestamp);
-  const stage = sanitizeOptionalString(raw.stage);
-  const state = sanitizeOptionalString(raw.state);
-  const label = sanitizeOptionalString(raw.label);
-  const index = Number(raw.index);
-  const total = Number(raw.total);
-  const pidMatch = runId?.match(GUARDEX_FINISH_RUN_ID_RE);
-  const pid = Number(pidMatch?.[1]);
-  const updatedAt = timestamp ? Date.parse(timestamp) : Number.NaN;
-
-  if (!runId || !timestamp || !stage || stage === 'finish' || !state || state === 'pending' || !label) return null;
-  if (!Number.isSafeInteger(index) || index <= 0 || !Number.isSafeInteger(total) || total <= 0 || index > total) return null;
-  if (!Number.isSafeInteger(pid) || pid <= 0 || !isProcessAlive(pid)) return null;
-  if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > GUARDEX_FINISH_MAX_AGE_MS) return null;
-  if (GUARDEX_TERMINAL_STATES.has(state)) return null;
-
-  return {
-    active: true,
-    stage: stage.slice(0, 40),
-    state: state.slice(0, 40),
-    index,
-    total,
-    label: label.slice(0, 80),
-    updatedAt: timestamp,
-  };
-}
-
-async function readGuardexFinishFile(path: string): Promise<GuardexFinishStateForHud | null> {
-  try {
-    const lines = (await readFileTail(path)).split('\n');
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index]?.trim();
-      if (!line) continue;
-      try {
-        const event = JSON.parse(line) as RawGuardexFinishEvent;
-        const state = normalizeGuardexFinishEvent(event);
-        if (state) return state;
-        if (event.schemaVersion === 1 && GUARDEX_TERMINAL_STATES.has(String(event.state || ''))) return null;
-      } catch {
-        // The writer may be appending the trailing JSON line while the HUD reads it.
-      }
+async function readGuardexFinishFile(path: string, pid: number): Promise<GuardexFinishStateForHud | null> {
+  const runId = basename(path, '.jsonl');
+  const stages: GuardexFinishStateForHud['stages'] = {};
+  let updatedAt: number | undefined;
+  for (const line of (await readFileTail(path)).split('\n')) {
+    if (!line.trim()) continue;
+    let event: RawGuardexFinishEvent | null;
+    try {
+      event = JSON.parse(line) as RawGuardexFinishEvent | null;
+    } catch {
+      // The bounded tail can start mid-line, and the writer may be appending a line.
+      continue;
     }
-  } catch {
-    // Optional observability must remain fail-open for missing or unreadable files.
+    if (event?.schemaVersion !== 1 || event.runId !== runId || typeof event.timestamp !== 'string') continue;
+    const timestamp = Date.parse(event.timestamp);
+    if (!Number.isFinite(timestamp)) continue;
+    const state = event.kind === 'guard-failure' ? 'failed'
+      : GUARDEX_FINISH_STAGE_STATES.find(state => state === event.state);
+    if (event.stage === 'finish' && (event.state === 'started' || state)) {
+      updatedAt = timestamp;
+      continue;
+    }
+    const stage = GUARDEX_FINISH_STAGES.find(([id]) => id === event.stage)?.[0];
+    if (stage && state) {
+      stages[stage] = state;
+      updatedAt = timestamp;
+    }
   }
-  return null;
+  if (updatedAt === undefined) return null;
+
+  let status: GuardexFinishStateForHud['status'] = 'running';
+  if (Object.values(stages).includes('failed')) status = 'failed';
+  else if (isGuardexFinishStageSettled(stages.cleanup)) status = stages.merge === 'complete' ? 'merged' : 'closed';
+
+  if (status === 'running' ? !isProcessAlive(pid) : Date.now() - updatedAt > GUARDEX_FINISH_LINGER_MS) return null;
+  return { stages, status };
 }
 
-/** Read the newest active GitGuardex branch-finish event stream. */
+function getPrimaryCheckoutRoot(layout: GitLayout | null): string | undefined {
+  if (layout && layout.gitDir !== layout.commonDir && basename(layout.commonDir) === '.git') {
+    return dirname(layout.commonDir);
+  }
+}
+
+/** Read the newest visible GitGuardex branch-finish event stream. */
 export async function readGuardexFinishState(
   cwd: string,
   dependencies: GuardexFinishStateDependencies = {},
 ): Promise<GuardexFinishStateForHud | null> {
   const layout = findGitLayout(cwd);
   const local = await readGuardexFinishCheckout(layout?.worktreeRoot ?? cwd, dependencies);
-  if (local || !layout || layout.gitDir === layout.commonDir || basename(layout.commonDir) !== '.git') {
-    return local;
-  }
+  const primary = getPrimaryCheckoutRoot(layout);
   // Newer GitGuardex versions keep a shared stream in the primary checkout.
   // Keep local worktree streams readable for older versions and fallbacks.
-  return readGuardexFinishCheckout(dirname(layout.commonDir), dependencies);
+  return local ?? (primary ? readGuardexFinishCheckout(primary, dependencies) : null);
 }
 
 async function readGuardexFinishCheckout(
@@ -213,7 +201,9 @@ async function readGuardexFinishCheckout(
         const match = entry.name.match(GUARDEX_FINISH_FILE_RE);
         if (!match) return [];
         const startedAt = Number.parseInt(match[1], 36);
-        return Number.isSafeInteger(startedAt) ? [{ name: entry.name, startedAt }] : [];
+        const pid = Number(match[2]);
+        return Number.isSafeInteger(startedAt) && Number.isSafeInteger(pid) && pid > 0
+          ? [{ name: entry.name, startedAt, pid }] : [];
       })
       .sort((left, right) => right.startedAt - left.startedAt || right.name.localeCompare(left.name))
       .slice(0, GUARDEX_FINISH_MAX_CANDIDATES);
@@ -221,12 +211,13 @@ async function readGuardexFinishCheckout(
     const candidates = await Promise.all(recentEntries
       .map(async entry => ({
         path: join(directory, entry.name),
+        pid: entry.pid,
         modifiedAt: (await statFile(join(directory, entry.name))).mtimeMs,
       })));
     candidates.sort((left, right) => right.modifiedAt - left.modifiedAt);
-    for (const candidate of candidates) {
-      const state = await readGuardexFinishFile(candidate.path);
-      if (state) return state;
+    const newest = candidates[0];
+    if (newest && Date.now() - newest.modifiedAt <= GUARDEX_FINISH_MAX_AGE_MS) {
+      return await readGuardexFinishFile(newest.path, newest.pid);
     }
   } catch {
     // GitGuardex is optional; repos without its state directory render normally.
@@ -519,9 +510,17 @@ export async function readSessionState(cwd: string): Promise<SessionStateForHud 
 }
 
 export async function readHudConfig(cwd: string): Promise<ResolvedHudConfig> {
-  const repoRoot = findGitLayout(cwd)?.worktreeRoot ?? cwd;
-  const config = await readJsonFile<HudConfig>(join(repoRoot, '.omx', 'hud-config.json'));
-  return normalizeHudConfig(config);
+  const layout = findGitLayout(cwd);
+  const configPath = join('.omx', 'hud-config.json');
+  try {
+    const content = await readFile(join(layout?.worktreeRoot ?? cwd, configPath), 'utf-8');
+    return normalizeHudConfig(JSON.parse(content) as HudConfig);
+  } catch (error) {
+    const primary = getPrimaryCheckoutRoot(layout);
+    const config = primary && (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? await readJsonFile<HudConfig>(join(primary, configPath)) : null;
+    return normalizeHudConfig(config);
+  }
 }
 
 export function readVersion(): string | null {
