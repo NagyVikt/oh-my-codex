@@ -74,6 +74,8 @@ async function writeGuardexFinishEvents(cwd: string, runId: string, events: unkn
 }
 
 describe('readGuardexFinishState', () => {
+  const outsideTmux = { env: {} };
+
   it('reads the latest non-pending phase from a live finish process', async () => {
     await withTempRepo('omx-hud-guardex-finish-', async (cwd) => {
       const runId = `finish-test-${process.pid}-12345678`;
@@ -83,7 +85,7 @@ describe('readGuardexFinishState', () => {
         { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
       ]);
 
-      assert.deepEqual(await readGuardexFinishState(cwd), {
+      assert.deepEqual(await readGuardexFinishState(cwd, outsideTmux), {
         active: true,
         stage: 'review',
         state: 'running',
@@ -94,7 +96,38 @@ describe('readGuardexFinishState', () => {
       });
       assert.equal((await readAllState(cwd)).guardexFinish, null);
       const enabledConfig = normalizeHudConfig({ guardex: { enabled: true } });
-      assert.equal((await readAllState(cwd, enabledConfig)).guardexFinish?.stage, 'review');
+      assert.equal((await readAllState(cwd, enabledConfig, outsideTmux.env)).guardexFinish?.stage, 'review');
+    });
+  });
+
+  it('only displays the owner pane’s finish, even in a shared checkout', async () => {
+    await withTempRepo('omx-hud-guardex-panes-', async (cwd) => {
+      const start = Date.now();
+      const writeRun = (offset: number, scope: string, stage: string) => {
+        const runId = `finish-${(start + offset).toString(36)}-${process.pid}-12345678${scope}`;
+        return writeGuardexFinishEvents(cwd, runId, [
+          { schemaVersion: 1, runId, timestamp: new Date(start).toISOString(), stage, state: 'running', index: 4, total: 8, label: stage },
+        ]);
+      };
+      await writeRun(0, '-tmux-42-p7', 'review');
+      // Other panes must not fill the bounded candidate list before pane %7 is considered.
+      for (let offset = 1; offset <= 40; offset += 1) {
+        await writeRun(offset, '-tmux-42-p8', 'ci');
+      }
+      await writeRun(41, '-tmux-99-p7', 'merge');
+      assert.equal(await readGuardexFinishState(cwd, outsideTmux), null);
+      await writeRun(42, '', 'preflight');
+
+      const TMUX = '/tmp/socket,with-comma,42,1';
+      const attached = { TMUX, TMUX_PANE: '%8', OMX_TMUX_HUD_LEADER_PANE: '%7' };
+      const config = normalizeHudConfig({ guardex: { enabled: true } });
+      assert.equal((await readAllState(cwd, config, attached)).guardexFinish?.stage, 'review');
+      assert.equal((await readGuardexFinishState(cwd, { env: { TMUX, TMUX_PANE: '%8' } }))?.stage, 'ci');
+      assert.equal(await readGuardexFinishState(cwd, { env: { TMUX, TMUX_PANE: '%9' } }), null);
+      assert.equal(await readGuardexFinishState(cwd, { env: { TMUX, TMUX_PANE: '%8', OMX_TMUX_HUD_LEADER_PANE: 'invalid' } }), null);
+      assert.equal(await readGuardexFinishState(cwd, { env: { TMUX: 'invalid', TMUX_PANE: '%7' } }), null);
+      assert.equal((await readGuardexFinishState(cwd, { env: { TMUX: '/tmp/other,99,1', TMUX_PANE: '%7' } }))?.stage, 'merge');
+      assert.equal((await readGuardexFinishState(cwd, outsideTmux))?.stage, 'preflight');
     });
   });
 
@@ -105,7 +138,7 @@ describe('readGuardexFinishState', () => {
         { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'cleanup', state: 'finished', index: 8, total: 8, label: 'Cleanup' },
       ]);
 
-      assert.equal(await readGuardexFinishState(cwd), null);
+      assert.equal(await readGuardexFinishState(cwd, outsideTmux), null);
     });
   });
 
@@ -116,13 +149,15 @@ describe('readGuardexFinishState', () => {
       git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init', '--allow-empty');
       const linked = join(cwd, 'linked checkout');
       git('worktree', 'add', '--detach', linked);
-      const runId = `finish-test-${process.pid}-12345678`;
+      const runId = `finish-test-${process.pid}-12345678-tmux-42-p7`;
       const timestamp = new Date().toISOString();
       await writeGuardexFinishEvents(cwd, runId, [
         { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
       ]);
 
-      assert.equal((await readGuardexFinishState(linked))?.stage, 'review');
+      assert.equal((await readGuardexFinishState(linked, {
+        env: { TMUX: '/tmp/tmux,42,0', TMUX_PANE: '%7' },
+      }))?.stage, 'review');
     });
   });
 
@@ -136,7 +171,7 @@ describe('readGuardexFinishState', () => {
         '{"schemaVersion":1,"stage":',
       ].join('\n'));
 
-      assert.equal((await readGuardexFinishState(cwd))?.stage, 'ci');
+      assert.equal((await readGuardexFinishState(cwd, outsideTmux))?.stage, 'ci');
     });
   });
 
@@ -147,7 +182,7 @@ describe('readGuardexFinishState', () => {
         { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'merge', state: 'running', index: 7, total: 8, label: 'Merge' },
       ]);
 
-      assert.equal(await readGuardexFinishState(cwd), null);
+      assert.equal(await readGuardexFinishState(cwd, outsideTmux), null);
     });
   });
 
@@ -164,6 +199,7 @@ describe('readGuardexFinishState', () => {
 
       let metadataReads = 0;
       const state = await readGuardexFinishState(cwd, {
+        ...outsideTmux,
         statFile: async path => {
           metadataReads += 1;
           return stat(path);

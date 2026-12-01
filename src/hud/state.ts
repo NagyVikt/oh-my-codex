@@ -46,6 +46,7 @@ import type {
   GuardexFinishStateForHud,
 } from './types.js';
 import { DEFAULT_HUD_CONFIG } from './types.js';
+import { OMX_TMUX_HUD_LEADER_PANE_ENV, parseCanonicalTmuxPaneId } from './tmux.js';
 
 async function readJsonFile<T>(path: string): Promise<T | null> {
   try {
@@ -91,11 +92,21 @@ const GUARDEX_FINISH_TAIL_BYTES = 64 * 1024;
 const GUARDEX_FINISH_MAX_CANDIDATES = 32;
 const GUARDEX_FINISH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const GUARDEX_FINISH_RUN_ID_RE = /^finish-[^-]+-(\d+)-/;
-const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-\d+-[^/]+\.jsonl$/;
+const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-\d+-[a-f0-9]{8}(-tmux-[1-9]\d*-p(?:0|[1-9]\d*))?\.jsonl$/;
 const GUARDEX_TERMINAL_STATES = new Set(['failed', 'finished']);
 
 interface GuardexFinishStateDependencies {
   statFile?: (path: string) => Promise<{ mtimeMs: number }>;
+  env?: NodeJS.ProcessEnv;
+}
+
+function guardexFinishPaneScope(env: NodeJS.ProcessEnv): string | null {
+  const leader = env[OMX_TMUX_HUD_LEADER_PANE_ENV];
+  if (!env.TMUX && !leader && !env.TMUX_PANE) return '';
+  const serverPid = env.TMUX?.match(/,([1-9]\d*),\d+$/)?.[1];
+  // An attached HUD runs in a separate pane from the command it reports on.
+  const pane = parseCanonicalTmuxPaneId(leader ?? env.TMUX_PANE);
+  return serverPid && pane ? `-tmux-${serverPid}-p${pane.slice(1)}` : null;
 }
 
 interface RawGuardexFinishEvent {
@@ -164,12 +175,14 @@ function normalizeGuardexFinishEvent(raw: RawGuardexFinishEvent): GuardexFinishS
 
 async function readGuardexFinishFile(path: string): Promise<GuardexFinishStateForHud | null> {
   try {
+    const runId = basename(path, '.jsonl');
     const lines = (await readFileTail(path)).split('\n');
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index]?.trim();
       if (!line) continue;
       try {
         const event = JSON.parse(line) as RawGuardexFinishEvent;
+        if (event.runId !== runId) continue;
         const state = normalizeGuardexFinishEvent(event);
         if (state) return state;
         if (event.schemaVersion === 1 && GUARDEX_TERMINAL_STATES.has(String(event.state || ''))) return null;
@@ -188,18 +201,21 @@ export async function readGuardexFinishState(
   cwd: string,
   dependencies: GuardexFinishStateDependencies = {},
 ): Promise<GuardexFinishStateForHud | null> {
+  const paneScope = guardexFinishPaneScope(dependencies.env ?? process.env);
+  if (paneScope === null) return null;
   const layout = findGitLayout(cwd);
-  const local = await readGuardexFinishCheckout(layout?.worktreeRoot ?? cwd, dependencies);
+  const local = await readGuardexFinishCheckout(layout?.worktreeRoot ?? cwd, paneScope, dependencies);
   if (local || !layout || layout.gitDir === layout.commonDir || basename(layout.commonDir) !== '.git') {
     return local;
   }
   // Newer GitGuardex versions keep a shared stream in the primary checkout.
   // Keep local worktree streams readable for older versions and fallbacks.
-  return readGuardexFinishCheckout(dirname(layout.commonDir), dependencies);
+  return readGuardexFinishCheckout(dirname(layout.commonDir), paneScope, dependencies);
 }
 
 async function readGuardexFinishCheckout(
   repoRoot: string,
+  paneScope: string,
   dependencies: GuardexFinishStateDependencies,
 ): Promise<GuardexFinishStateForHud | null> {
   const directory = join(repoRoot, '.omx', 'state', 'finish-runs');
@@ -211,7 +227,7 @@ async function readGuardexFinishCheckout(
       .flatMap(entry => {
         if (!entry.isFile()) return [];
         const match = entry.name.match(GUARDEX_FINISH_FILE_RE);
-        if (!match) return [];
+        if (!match || (match[2] ?? '') !== paneScope) return [];
         const startedAt = Number.parseInt(match[1], 36);
         return Number.isSafeInteger(startedAt) ? [{ name: entry.name, startedAt }] : [];
       })
@@ -971,7 +987,11 @@ function codeReviewFromSubagentEvidence(
 }
 
 /** Read all state files and build the full render context */
-export async function readAllState(cwd: string, config: ResolvedHudConfig = DEFAULT_HUD_CONFIG): Promise<HudRenderContext> {
+export async function readAllState(
+  cwd: string,
+  config: ResolvedHudConfig = DEFAULT_HUD_CONFIG,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<HudRenderContext> {
   const version = readVersion();
   const gitBranch = buildGitBranchLabel(cwd, config);
   const [metrics, hudNotify, session, currentSessionId, subagentTracking, guardexFinish] = await Promise.all([
@@ -980,7 +1000,7 @@ export async function readAllState(cwd: string, config: ResolvedHudConfig = DEFA
     readSessionState(cwd),
     readCurrentSessionId(cwd),
     readSubagentTrackingState(cwd),
-    config.guardex?.enabled === true ? readGuardexFinishState(cwd) : Promise.resolve(null),
+    config.guardex?.enabled === true ? readGuardexFinishState(cwd, { env }) : Promise.resolve(null),
   ]);
   const stateDir = getBaseStateDir(cwd);
   const canonicalSkillState = await readVisibleSkillActiveStateForStateDir(stateDir, currentSessionId);
