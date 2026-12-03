@@ -103,7 +103,7 @@ function renderGuardexFinish(
   if (!stage) return null;
   const position = `${index}/${total}`;
   const telemetry = renderFinishTelemetry(finish.telemetry, width);
-  const ciWaiting = stage === 'ci' && state === 'running' && !telemetry;
+  const ciWaiting = stage === 'ci' && state === 'running';
   const animates = state === 'running' && (stage === 'review' || stage === 'autofix');
   const frame = animates
     ? ` ${GUARDEX_SPINNER_FRAMES[Math.floor(Date.now() / GUARDEX_SPINNER_FRAME_MS) % GUARDEX_SPINNER_FRAMES.length]}`

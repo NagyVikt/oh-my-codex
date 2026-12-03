@@ -112,6 +112,10 @@ describe('readGuardexFinishState', () => {
       assert.deepEqual((await readGuardexFinishState(cwd))?.telemetry, {
         startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 1 via Codex',
       });
+      await writeGuardexFinishEvents(cwd, runId, [review, event(-4500, { detail: 'round 2 via Codex' })]);
+      assert.deepEqual((await readGuardexFinishState(cwd))?.telemetry, {
+        startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 2 via Codex',
+      });
       await writeGuardexFinishEvents(cwd, runId, [
         review,
         event(-4000, { state: 'complete' }),

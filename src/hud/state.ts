@@ -187,7 +187,7 @@ async function readGuardexFinishFile(path: string, runId: string): Promise<Guard
           ? Math.max(0, event.elapsedMs) : 0;
         stages.set(phase.stage, {
           phase,
-          startedAt: time - elapsed,
+          startedAt: Math.min(time - elapsed, previous?.phase.state === 'running' ? previous.startedAt : time),
           waitingFor: sanitizeOptionalString(event.detail)?.slice(0, 180) ?? null,
         });
       } catch {

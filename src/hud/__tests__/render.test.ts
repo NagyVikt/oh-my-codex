@@ -157,6 +157,16 @@ describe('renderHud – GitGuardex finish', () => {
     };
     assert.match(stripSgr(renderHud(noHeartbeat, 'focused', { maxWidth: 96 })),
       /heartbeat not yet reported · wait reason not reported/u);
+    const ci = {
+      ...ongoing,
+      guardexFinish: {
+        ...ongoing.guardexFinish, stage: 'ci', index: 6, label: 'CI checks',
+        telemetry: { ...ongoing.guardexFinish.telemetry, waitingFor: 'waiting for required GitHub checks' },
+      },
+    };
+    const twoLines = stripSgr(renderHud(ci, 'focused', { maxWidth: 96, maxLines: 2 }));
+    assert.match(twoLines, /CI · waiting for GitHub checks/u);
+    assert.equal(twoLines.split('\n').length, 2);
   });
 
   it('explains CI waiting without color and shortens it on narrow panels in every preset', () => {
