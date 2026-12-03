@@ -196,6 +196,33 @@ describe('readGuardexFinishState', () => {
     });
   });
 
+  it('renders recent preflight failures after exit, only in the owning pane', async () => {
+    await withTempRepo('omx-hud-guardex-preflight-failure-', async (cwd) => {
+      const owner = '-tmux-123-p4';
+      const runId = `finish-${Date.now().toString(36)}-2147483647-12345678${owner}`;
+      const failure = {
+        schemaVersion: 1, runId, timestamp: new Date().toISOString(),
+        stage: 'preflight', state: 'failed', index: 2, total: 8, label: 'Local preflight',
+        kind: 'preflight-test-summary',
+        failedTests: ['wires the Abide hook', 'fetches the package', 'reports missing Abide'],
+      };
+      await writeGuardexFinishEvents(cwd, runId, [
+        failure, { ...failure, kind: undefined, detail: 'preflight exited with status 1' },
+      ]);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p5' }), null);
+      const state = await readGuardexFinishState(cwd, { tmuxOwner: owner });
+      assert.equal(state?.state, 'failed');
+      const ctx = { ...await readAllState(cwd), guardexFinish: state };
+      const rendered = stripSgr(renderHud(ctx, 'focused', { maxWidth: 50 }));
+      assert.match(rendered, /Preflight failed/i);
+      for (const testName of failure.failedTests) assert.ok(rendered.includes(testName), rendered);
+
+      failure.timestamp = new Date(Date.now() - 90_000).toISOString();
+      await writeGuardexFinishEvents(cwd, runId, [failure]);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: owner }), null);
+    });
+  });
+
   it('bounds metadata reads when historical finish streams accumulate', async () => {
     await withTempRepo('omx-hud-guardex-bounded-', async (cwd) => {
       const timestamp = new Date().toISOString();
@@ -236,6 +263,7 @@ describe('readGuardexFinishState', () => {
 
       let metadataReads = 0;
       const state = await readGuardexFinishState(cwd, {
+        tmuxOwner: '-tmux-123-p4',
         statFile: async path => {
           metadataReads += 1;
           if (path.endsWith(`${removed}.jsonl`)) await rm(path);

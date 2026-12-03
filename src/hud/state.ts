@@ -90,11 +90,13 @@ function sanitizeOptionalString(value: unknown): string | undefined {
 const GUARDEX_FINISH_TAIL_BYTES = 64 * 1024;
 const GUARDEX_FINISH_MAX_CANDIDATES = 32;
 const GUARDEX_FINISH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
-const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-(\d+)-[^/]+\.jsonl$/;
+const GUARDEX_FAILURE_MAX_AGE_MS = 60_000;
+const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-(\d+)-[a-f0-9]{8}(-tmux-[1-9]\d*-p(?:0|[1-9]\d*))?\.jsonl$/;
 const GUARDEX_TERMINAL_STATES = new Set(['failed', 'finished']);
 
 interface GuardexFinishStateDependencies {
   statFile?: (path: string) => Promise<{ mtimeMs: number }>;
+  tmuxOwner?: string | null;
 }
 
 interface RawGuardexFinishEvent {
@@ -109,10 +111,13 @@ interface RawGuardexFinishEvent {
   kind?: unknown;
   elapsedMs?: unknown;
   detail?: unknown;
+  failedTests?: unknown;
+  omitted?: unknown;
 }
 
 export interface GuardexFinishWithTelemetry extends GuardexFinishStateForHud {
   telemetry?: { startedAt: number; heartbeatAt: number | null; waitingFor: string | null };
+  testFailure?: { tests: string[]; omitted: number };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -162,10 +167,13 @@ function normalizeGuardexFinishEvent(raw: RawGuardexFinishEvent): GuardexFinishS
   };
 }
 
-async function readGuardexFinishFile(path: string, runId: string): Promise<GuardexFinishWithTelemetry | null> {
+async function readGuardexFinishFile(
+  path: string, runId: string, alive: boolean, showFailure: boolean,
+): Promise<GuardexFinishWithTelemetry | null> {
   try {
     const lines = (await readFileTail(path)).split('\n');
     let latest: GuardexFinishStateForHud | null = null;
+    let failure: GuardexFinishWithTelemetry | null = null;
     let heartbeatAt: number | null = null;
     const stages = new Map<string, { phase: GuardexFinishStateForHud; startedAt: number; waitingFor: string | null }>();
     for (const line of lines) {
@@ -173,7 +181,24 @@ async function readGuardexFinishFile(path: string, runId: string): Promise<Guard
       try {
         const event = JSON.parse(line) as RawGuardexFinishEvent;
         if (event?.schemaVersion !== 1 || event.runId !== runId) continue;
-        if (GUARDEX_TERMINAL_STATES.has(String(event.state)) || event.kind === 'guard-failure') return null;
+        if (event.kind === 'preflight-test-summary') {
+          if (!showFailure || event.stage !== 'preflight' || event.state !== 'failed') continue;
+          const phase = normalizeGuardexFinishEvent(event);
+          const age = phase ? Date.now() - Date.parse(phase.updatedAt) : Infinity;
+          if (!phase || age < -5_000 || age > GUARDEX_FAILURE_MAX_AGE_MS) continue;
+          const tests = (Array.isArray(event.failedTests) ? event.failedTests : []).slice(0, 4)
+            .flatMap(value => {
+              const name = sanitizeOptionalString(value)?.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, 160);
+              return name ? [name] : [];
+            });
+          const omitted = Number(event.omitted);
+          if (tests.length) failure = { ...phase, testFailure: { tests, omitted: Number.isSafeInteger(omitted) && omitted > 0 ? omitted : 0 } };
+          continue;
+        }
+        if (GUARDEX_TERMINAL_STATES.has(String(event.state)) || event.kind === 'guard-failure') {
+          return event.state === 'finished' ? null : failure;
+        }
+        if (event.stage === 'preflight' && event.state === 'complete') failure = null;
         const phase = normalizeGuardexFinishEvent(event);
         if (!phase) continue;
         const time = Date.parse(phase.updatedAt);
@@ -194,7 +219,7 @@ async function readGuardexFinishFile(path: string, runId: string): Promise<Guard
         // The writer may be appending the trailing JSON line while the HUD reads it.
       }
     }
-    if (!latest) return null;
+    if (failure || !alive || !latest) return failure;
     // Preflight can settle while CI is still running. Show the live phase instead.
     const active = [...stages.values()].filter(({ phase }) => phase.state === 'running')
       .sort((a, b) => Date.parse(b.phase.updatedAt) - Date.parse(a.phase.updatedAt))[0];
@@ -240,10 +265,17 @@ async function readGuardexFinishCheckout(
   dependencies: GuardexFinishStateDependencies,
 ): Promise<GuardexFinishWithTelemetry | null> {
   const directory = join(repoRoot, '.omx', 'state', 'finish-runs');
+  const server = process.env.TMUX?.match(/,([1-9]\d*),\d+$/)?.[1];
+  const pane = process.env.TMUX_PANE?.match(/^%(0|[1-9]\d*)$/)?.[1];
+  const owner = dependencies.tmuxOwner === undefined
+    ? (server && pane ? `-tmux-${server}-p${pane}` : null)
+    : dependencies.tmuxOwner;
+  const canShowFailure = (scope: string | null) =>
+    scope === owner && (owner !== null || !process.env.TMUX);
   try {
     const entries = await readdir(directory, { withFileTypes: true });
-    // Guardex encodes the run start time and PID in the filename. Dead runs
-    // must not use up the bounded metadata and tail-read budget.
+    // Keep an independent, small budget for recently exited runs owned by
+    // this pane. Historical failures must not crowd out live progress reads.
     const orderedEntries = entries
       .flatMap(entry => {
         if (!entry.isFile()) return [];
@@ -252,25 +284,33 @@ async function readGuardexFinishCheckout(
         const startedAt = Number.parseInt(match[1], 36);
         const pid = Number(match[2]);
         return Number.isSafeInteger(startedAt) && Number.isSafeInteger(pid) && pid > 0
-          ? [{ name: entry.name, startedAt, pid }]
+          ? [{ name: entry.name, startedAt, pid, scope: match[3] ?? null }]
           : [];
       })
       .sort((left, right) => right.startedAt - left.startedAt || right.name.localeCompare(left.name));
-    const recentEntries: typeof orderedEntries = [];
+    const liveEntries: Array<(typeof orderedEntries)[number] & { alive: boolean }> = [];
+    const exitedEntries: typeof liveEntries = [];
     for (const entry of orderedEntries) {
-      if (!isProcessAlive(entry.pid)) continue;
-      recentEntries.push(entry);
-      if (recentEntries.length === GUARDEX_FINISH_MAX_CANDIDATES) break;
+      const supportsFailure = canShowFailure(entry.scope);
+      if (liveEntries.length === GUARDEX_FINISH_MAX_CANDIDATES && (!supportsFailure || exitedEntries.length === 8)) continue;
+      const alive = isProcessAlive(entry.pid);
+      if (alive && liveEntries.length < GUARDEX_FINISH_MAX_CANDIDATES) {
+        liveEntries.push({ ...entry, alive });
+      } else if (!alive && supportsFailure && exitedEntries.length < 8) {
+        exitedEntries.push({ ...entry, alive });
+      }
+      if (liveEntries.length === GUARDEX_FINISH_MAX_CANDIDATES && exitedEntries.length === 8) break;
     }
     const statFile = dependencies.statFile ?? stat;
-    const metadata = await Promise.allSettled(recentEntries.map(async ({ name }) => {
+    const metadata = await Promise.allSettled([...liveEntries, ...exitedEntries].map(async ({ name, alive, scope }) => {
       const path = join(directory, name);
-      return { path, runId: name.slice(0, -6), modifiedAt: (await statFile(path)).mtimeMs };
+      return { path, runId: name.slice(0, -6), modifiedAt: (await statFile(path)).mtimeMs, alive, showFailure: canShowFailure(scope) };
     }));
     const candidates = metadata.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      .filter(candidate => candidate.alive || Date.now() - candidate.modifiedAt <= GUARDEX_FAILURE_MAX_AGE_MS)
       .sort((left, right) => right.modifiedAt - left.modifiedAt);
     for (const candidate of candidates) {
-      const state = await readGuardexFinishFile(candidate.path, candidate.runId);
+      const state = await readGuardexFinishFile(candidate.path, candidate.runId, candidate.alive, candidate.showFailure);
       if (state) return state;
     }
   } catch {

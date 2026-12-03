@@ -109,6 +109,10 @@ function renderGuardexFinish(
     ? ` ${GUARDEX_SPINNER_FRAMES[Math.floor(Date.now() / GUARDEX_SPINNER_FRAME_MS) % GUARDEX_SPINNER_FRAMES.length]}`
     : '';
   const label = sanitizeDynamicText(ctx.guardexFinish.label).slice(0, 80) || stage;
+  if (finish.testFailure) {
+    const status = yellow('Preflight failed');
+    return { row: `${bold('GX Finish')} · ${position} · ${status}`, expanded: null, telemetry: null };
+  }
   const details = label + frame + (state === 'skipped' ? ' · skipped' : '');
   const status = ciWaiting ? 'CI · waiting for GitHub checks' : details;
   const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${yellow(status)}`;
@@ -262,7 +266,7 @@ function truncateDynamicText(value: string, maxLength: number): string {
 export function getHudRenderMaxLines(ctx: Pick<HudRenderContext, 'ultragoal' | 'team' | 'nativeAgents' | 'guardexFinish'>): number {
   const summaryLines = ctx.ultragoal?.active ? HUD_TMUX_ULTRAGOAL_HEIGHT_LINES : HUD_TMUX_HEIGHT_LINES;
   const finish: GuardexFinishWithTelemetry | null | undefined = ctx.guardexFinish;
-  return summaryLines + (finish?.active ? (finish.telemetry ? 2 : 1) : 0)
+  return summaryLines + (finish?.active ? 1 + (finish.testFailure?.tests.length ?? Number(Boolean(finish.telemetry))) : 0)
     + (ctx.team?.active ? ctx.team.workers?.length ?? 0 : 0) + (ctx.nativeAgents?.length ?? 0);
 }
 
@@ -649,8 +653,9 @@ export function renderHud(
   const finishRow = renderOptions.maxLines > 1 ? finish?.row : null;
   if (finish && !finishRow) parts.unshift(finish.row);
   const telemetry = finishRow ? finish?.telemetry : null;
+  const failure = (ctx.guardexFinish as GuardexFinishWithTelemetry | null | undefined)?.testFailure;
   const headerBudget = Math.max(1, renderOptions.maxLines - rosterCount
-    - Number(Boolean(finishRow)) - Number(Boolean(telemetry)));
+    - Number(Boolean(finishRow)) - (failure?.tests.length ?? Number(Boolean(telemetry))));
   const header = wrapHudParts(label, parts.length ? parts : [dim('No active modes.')], {
     ...renderOptions,
     maxLines: headerBudget,
@@ -658,11 +663,20 @@ export function renderHud(
   const clipRow = (row: string) => visibleLength(row) > width ? `${sliceAnsiVisible(row, 0, width - 1)}…` : row;
   const expanded = finish?.expanded;
   // Keep the live telemetry ahead of the decorative track when space is limited.
-  const finishBudget = renderOptions.maxLines - countRenderedHudLines(header) - rosterCount;
+  const finishBudget = renderOptions.maxLines - countRenderedHudLines(header) - (failure ? 0 : rosterCount);
   const finishRows = finishRow
     ? expanded && finishBudget >= expanded.length + Number(Boolean(telemetry)) ? expanded : [finishRow]
     : [];
   if (telemetry && finishRow && finishBudget >= 2) finishRows.splice(1, 0, telemetry);
+  if (failure && finishRow && finishBudget >= 2) {
+    const visibleTests = failure.tests.slice(0, finishBudget - 1);
+    const hidden = failure.omitted + failure.tests.length - visibleTests.length;
+    for (const [index, test] of visibleTests.entries()) {
+      const suffix = index === visibleTests.length - 1 && hidden ? ` (+${hidden} more)` : '';
+      const prefix = index === 0 ? 'Failed tests: ' : '  · ';
+      finishRows.push(prefix + sanitizeDynamicText(test) + suffix);
+    }
+  }
   const summary = [header, ...finishRows.map(clipRow)].join('\n');
   if (rosterCount === 0) return summary;
   const availableRows = renderOptions.maxLines - countRenderedHudLines(summary);
