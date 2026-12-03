@@ -91,10 +91,38 @@ describe('readGuardexFinishState', () => {
         total: 8,
         label: 'AI review',
         updatedAt: timestamp,
+        telemetry: { startedAt: Date.parse(timestamp), heartbeatAt: null, waitingFor: null },
       });
       assert.equal((await readAllState(cwd)).guardexFinish, null);
       const enabledConfig = normalizeHudConfig({ guardex: { enabled: true } });
       assert.equal((await readAllState(cwd, enabledConfig)).guardexFinish?.stage, 'review');
+    });
+  });
+
+  it('folds heartbeats and keeps the running CI phase when parallel preflight settles', async () => {
+    await withTempRepo('omx-hud-guardex-telemetry-', async (cwd) => {
+      const runId = `finish-test-${process.pid}-12345678`;
+      const now = Date.now();
+      const event = (ms: number, extra: Record<string, unknown> = {}) => ({
+        schemaVersion: 1, runId, timestamp: new Date(now + ms).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review', ...extra,
+      });
+      const review = event(-5000, { kind: 'heartbeat', elapsedMs: 12000, detail: 'round 1 via Codex' });
+      await writeGuardexFinishEvents(cwd, runId, [review]);
+      assert.deepEqual((await readGuardexFinishState(cwd))?.telemetry, {
+        startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 1 via Codex',
+      });
+      await writeGuardexFinishEvents(cwd, runId, [
+        review,
+        event(-4000, { state: 'complete' }),
+        event(-3000, { stage: 'ci', index: 6, label: 'CI checks', detail: 'waiting for required GitHub checks' }),
+        event(-2000, { stage: 'preflight', index: 2, state: 'complete', label: 'Local preflight' }),
+      ]);
+      const ci = await readGuardexFinishState(cwd);
+      assert.equal(ci?.stage, 'ci');
+      assert.deepEqual(ci?.telemetry, {
+        startedAt: now - 3000, heartbeatAt: now - 5000, waitingFor: 'waiting for required GitHub checks',
+      });
     });
   });
 
