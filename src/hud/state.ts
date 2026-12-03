@@ -91,7 +91,7 @@ const GUARDEX_FINISH_TAIL_BYTES = 64 * 1024;
 const GUARDEX_FINISH_MAX_CANDIDATES = 32;
 const GUARDEX_FINISH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const GUARDEX_FINISH_RUN_ID_RE = /^finish-[^-]+-(\d+)-/;
-const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-\d+-[^/]+\.jsonl$/;
+const GUARDEX_FINISH_FILE_RE = /^finish-([0-9a-z]+)-(\d+)-[^/]+\.jsonl$/;
 const GUARDEX_TERMINAL_STATES = new Set(['failed', 'finished']);
 
 interface GuardexFinishStateDependencies {
@@ -183,19 +183,29 @@ async function readGuardexFinishFile(path: string): Promise<GuardexFinishStateFo
   return null;
 }
 
+function guardexCheckoutRoots(cwd: string): { local: string; primary?: string } {
+  const layout = findGitLayout(cwd);
+  const local = layout?.worktreeRoot ?? cwd;
+  if (layout && layout.gitDir !== layout.commonDir && basename(layout.commonDir) === '.git') {
+    return { local, primary: dirname(layout.commonDir) };
+  }
+  return { local };
+}
+
 /** Read the newest active GitGuardex branch-finish event stream. */
 export async function readGuardexFinishState(
   cwd: string,
   dependencies: GuardexFinishStateDependencies = {},
 ): Promise<GuardexFinishStateForHud | null> {
-  const layout = findGitLayout(cwd);
-  const local = await readGuardexFinishCheckout(layout?.worktreeRoot ?? cwd, dependencies);
-  if (local || !layout || layout.gitDir === layout.commonDir || basename(layout.commonDir) !== '.git') {
-    return local;
-  }
   // Newer GitGuardex versions keep a shared stream in the primary checkout.
   // Keep local worktree streams readable for older versions and fallbacks.
-  return readGuardexFinishCheckout(dirname(layout.commonDir), dependencies);
+  const roots = guardexCheckoutRoots(cwd);
+  const [local, shared] = await Promise.all([
+    readGuardexFinishCheckout(roots.local, dependencies),
+    roots.primary ? readGuardexFinishCheckout(roots.primary, dependencies) : null,
+  ]);
+  if (!local || (shared && Date.parse(shared.updatedAt) > Date.parse(local.updatedAt))) return shared;
+  return local;
 }
 
 async function readGuardexFinishCheckout(
@@ -205,25 +215,33 @@ async function readGuardexFinishCheckout(
   const directory = join(repoRoot, '.omx', 'state', 'finish-runs');
   try {
     const entries = await readdir(directory, { withFileTypes: true });
-    // Guardex encodes the run start time as base36 in each filename. Bound the
-    // newest run IDs before metadata reads so one HUD tick stays O(1).
-    const recentEntries = entries
+    // Guardex encodes the run start time and PID in the filename. Dead runs
+    // must not use up the bounded metadata and tail-read budget.
+    const orderedEntries = entries
       .flatMap(entry => {
         if (!entry.isFile()) return [];
         const match = entry.name.match(GUARDEX_FINISH_FILE_RE);
         if (!match) return [];
         const startedAt = Number.parseInt(match[1], 36);
-        return Number.isSafeInteger(startedAt) ? [{ name: entry.name, startedAt }] : [];
+        const pid = Number(match[2]);
+        return Number.isSafeInteger(startedAt) && Number.isSafeInteger(pid) && pid > 0
+          ? [{ name: entry.name, startedAt, pid }]
+          : [];
       })
-      .sort((left, right) => right.startedAt - left.startedAt || right.name.localeCompare(left.name))
-      .slice(0, GUARDEX_FINISH_MAX_CANDIDATES);
+      .sort((left, right) => right.startedAt - left.startedAt || right.name.localeCompare(left.name));
+    const recentEntries: typeof orderedEntries = [];
+    for (const entry of orderedEntries) {
+      if (!isProcessAlive(entry.pid)) continue;
+      recentEntries.push(entry);
+      if (recentEntries.length === GUARDEX_FINISH_MAX_CANDIDATES) break;
+    }
     const statFile = dependencies.statFile ?? stat;
-    const candidates = await Promise.all(recentEntries
-      .map(async entry => ({
-        path: join(directory, entry.name),
-        modifiedAt: (await statFile(join(directory, entry.name))).mtimeMs,
-      })));
-    candidates.sort((left, right) => right.modifiedAt - left.modifiedAt);
+    const metadata = await Promise.allSettled(recentEntries.map(async ({ name }) => {
+      const path = join(directory, name);
+      return { path, modifiedAt: (await statFile(path)).mtimeMs };
+    }));
+    const candidates = metadata.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      .sort((left, right) => right.modifiedAt - left.modifiedAt);
     for (const candidate of candidates) {
       const state = await readGuardexFinishFile(candidate.path);
       if (state) return state;
@@ -519,9 +537,16 @@ export async function readSessionState(cwd: string): Promise<SessionStateForHud 
 }
 
 export async function readHudConfig(cwd: string): Promise<ResolvedHudConfig> {
-  const repoRoot = findGitLayout(cwd)?.worktreeRoot ?? cwd;
-  const config = await readJsonFile<HudConfig>(join(repoRoot, '.omx', 'hud-config.json'));
-  return normalizeHudConfig(config);
+  const { local, primary } = guardexCheckoutRoots(cwd);
+  const config = await readJsonFile<HudConfig>(join(local, '.omx', 'hud-config.json'));
+  const normalized = normalizeHudConfig(config);
+  if (primary && typeof config?.guardex?.enabled !== 'boolean') {
+    const shared = await readJsonFile<HudConfig>(join(primary, '.omx', 'hud-config.json'));
+    if (typeof shared?.guardex?.enabled === 'boolean') {
+      normalized.guardex = { enabled: shared.guardex.enabled };
+    }
+  }
+  return normalized;
 }
 
 export function readVersion(): string | null {

@@ -302,6 +302,7 @@ export async function runWatchMode(
 
   let firstRender = true;
   let inFlight = false;
+  let authorityInFlight = false;
   let queued = false;
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -544,11 +545,17 @@ export async function runWatchMode(
           });
         }
       }
-      try {
-        await dependencies.runAuthorityTickFn({ cwd: frameCwd });
-      } catch (authorityError) {
-        const message = authorityError instanceof Error ? authorityError.message : String(authorityError);
-        dependencies.writeStderr(`HUD watch authority tick failed: ${message}\n`);
+      if (!authorityInFlight) {
+        authorityInFlight = true;
+        // The authority watcher has its own lifecycle; it must not gate a frame.
+        void Promise.resolve()
+          .then(() => dependencies.runAuthorityTickFn({ cwd: frameCwd }))
+          .catch((error: unknown) => {
+            if (stopped) return;
+            const message = error instanceof Error ? error.message : String(error);
+            dependencies.writeStderr(`HUD watch authority tick failed: ${message}\n`);
+          })
+          .finally(() => { authorityInFlight = false; });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

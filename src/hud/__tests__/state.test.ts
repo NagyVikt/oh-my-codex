@@ -118,11 +118,24 @@ describe('readGuardexFinishState', () => {
       git('worktree', 'add', '--detach', linked);
       const runId = `finish-test-${process.pid}-12345678`;
       const timestamp = new Date().toISOString();
+      await mkdir(join(cwd, '.omx'), { recursive: true });
+      await writeFile(join(cwd, '.omx', 'hud-config.json'), JSON.stringify({ preset: 'full', guardex: { enabled: true } }));
       await writeGuardexFinishEvents(cwd, runId, [
-        { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
+        { schemaVersion: 1, runId, timestamp, stage: 'ci', state: 'running', index: 6, total: 8, label: 'CI checks' },
       ]);
+      const localRunId = `finish-test-${process.pid}-87654321`;
+      await writeGuardexFinishEvents(linked, localRunId, [{
+        schemaVersion: 1, runId: localRunId, timestamp: new Date(Date.parse(timestamp) - 30_000).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review',
+      }]);
 
-      assert.equal((await readGuardexFinishState(linked))?.stage, 'review');
+      assert.equal((await readGuardexFinishState(linked))?.stage, 'ci');
+      const inherited = await readHudConfig(linked);
+      assert.equal((await readAllState(linked, inherited)).guardexFinish?.stage, 'ci');
+      assert.equal(inherited.preset, normalizeHudConfig(null).preset);
+
+      await writeFile(join(linked, '.omx', 'hud-config.json'), JSON.stringify({ guardex: { enabled: false } }));
+      assert.equal((await readAllState(linked, await readHudConfig(linked))).guardexFinish, null);
     });
   });
 
@@ -172,6 +185,33 @@ describe('readGuardexFinishState', () => {
 
       assert.equal(state?.stage, 'review');
       assert.equal(metadataReads, 32);
+    });
+  });
+
+  it('keeps a live run visible when dead run files fill the recent window and a file disappears', async () => {
+    await withTempRepo('omx-hud-guardex-race-', async (cwd) => {
+      const now = Date.now();
+      const live = `finish-${(now - 100).toString(36)}-${process.pid}-11111111`;
+      const removed = `finish-${now.toString(36)}-${process.pid}-22222222`;
+      const event = { schemaVersion: 1, timestamp: new Date(now).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' };
+      await writeGuardexFinishEvents(cwd, live, [{ ...event, runId: live }]);
+      await writeGuardexFinishEvents(cwd, removed, [{ ...event, runId: removed }]);
+      for (let index = 1; index <= 32; index += 1) {
+        const dead = `finish-${(now + index).toString(36)}-2147483647-33333333`;
+        await writeGuardexFinishEvents(cwd, dead, [{ ...event, runId: dead }]);
+      }
+
+      let metadataReads = 0;
+      const state = await readGuardexFinishState(cwd, {
+        statFile: async path => {
+          metadataReads += 1;
+          if (path.endsWith(`${removed}.jsonl`)) await rm(path);
+          return stat(path);
+        },
+      });
+      assert.equal(state?.stage, 'review');
+      assert.equal(metadataReads, 2);
     });
   });
 });
