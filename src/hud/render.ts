@@ -71,6 +71,17 @@ const GUARDEX_STAGES = [
   ['cleanup', 'Cleanup'],
 ] as const;
 
+function guardexStageMark(state: string | undefined): string {
+  switch (state) {
+    case 'running': return cyan('▶');
+    case 'complete':
+    case 'finished': return green('●');
+    case 'skipped': return dim('–');
+    case 'failed': return yellow('×');
+    default: return dim('○');
+  }
+}
+
 function formatFinishAge(milliseconds: number): string {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
   const hours = Math.floor(seconds / 3600);
@@ -97,8 +108,9 @@ function renderGuardexFinish(
 ): { row: string; expanded: string[] | null; telemetry: string | null } | null {
   if (!ctx.guardexFinish?.active) return null;
   const finish: GuardexFinishWithTelemetry = ctx.guardexFinish;
-  const { index, total, state } = finish;
-  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index <= 0 || total <= 0 || index > total) return null;
+  const { index, total, state, stageStates } = finish;
+  const starting = index === 0 && state === 'started' && finish.stage === 'finish';
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || (!starting && index <= 0) || total <= 0 || index > total) return null;
   const stage = sanitizeDynamicText(ctx.guardexFinish.stage).slice(0, 40);
   if (!stage) return null;
   const position = `${index}/${total}`;
@@ -118,6 +130,22 @@ function renderGuardexFinish(
     : label + frame + (state === 'skipped' ? ' · skipped' : '');
   const status = ciWaiting ? 'CI · waiting for GitHub checks' : details;
   const statusColor = state === 'finished' ? green : yellow;
+  if (stageStates && total === GUARDEX_STAGES.length) {
+    const states = GUARDEX_STAGES.map(([id]) => stageStates[id]);
+    const settled = states.filter(mark => mark === 'complete' || mark === 'skipped' || mark === 'finished').length;
+    const prefix = bold(`GX ${state === 'finished' ? total : settled}/${total}`);
+    const active = GUARDEX_STAGES.filter(([id]) => stageStates[id] === 'running').map(([, name]) => name);
+    const labels = starting ? '' : state === 'running' && !ciWaiting && active.length ? active.join(' + ') : status;
+    const suffix = labels ? `  ${statusColor(labels)}` : '';
+    const track = dim('[') + states.map(guardexStageMark).join('') + dim(']');
+    const row = `${prefix}  ${track}${suffix}`;
+    const withoutTrack = prefix + suffix;
+    return {
+      row: visibleLength(row) <= width ? row : visibleLength(withoutTrack) <= width ? withoutTrack : prefix,
+      expanded: null,
+      telemetry,
+    };
+  }
   const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${statusColor(status)}`;
   let expanded: string[] | null = null;
   if (total === GUARDEX_STAGES.length && GUARDEX_STAGES[index - 1]?.[0] === stage

@@ -119,6 +119,7 @@ interface RawGuardexFinishEvent {
 export interface GuardexFinishWithTelemetry extends GuardexFinishStateForHud {
   telemetry?: { startedAt: number; heartbeatAt: number | null; waitingFor: string | null };
   testFailure?: { tests: string[]; omitted: number };
+  stageStates?: Readonly<Record<string, string>>;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -153,8 +154,9 @@ function normalizeGuardexFinishEvent(raw: RawGuardexFinishEvent): GuardexFinishS
   const total = Number(raw.total);
   const updatedAt = timestamp ? Date.parse(timestamp) : Number.NaN;
 
-  if (!timestamp || !stage || stage === 'finish' || !state || state === 'pending' || !label) return null;
-  if (!Number.isSafeInteger(index) || index <= 0 || !Number.isSafeInteger(total) || total <= 0 || index > total) return null;
+  if (!timestamp || !stage || !state || state === 'pending' || !label) return null;
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || total <= 0 || index > total) return null;
+  if (stage === 'finish' ? state !== 'started' || index !== 0 : index <= 0) return null;
   if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > GUARDEX_FINISH_MAX_AGE_MS) return null;
 
   return {
@@ -178,6 +180,13 @@ async function readGuardexFinishFile(
     let failure: GuardexFinishWithTelemetry | null = null;
     let heartbeatAt: number | null = null;
     const stages = new Map<string, { phase: GuardexFinishStateForHud; startedAt: number; waitingFor: string | null }>();
+    const withStageStates = (phase: GuardexFinishWithTelemetry): GuardexFinishWithTelemetry => ({
+      ...phase,
+      stageStates: Object.fromEntries([
+        ...[...stages].map(([stage, entry]) => [stage, entry.phase.state] as const),
+        ...(phase.stage === 'finish' ? [] : [[phase.stage, phase.state] as const]),
+      ]),
+    });
     for (const line of lines) {
       if (!line.trim()) continue;
       try {
@@ -201,11 +210,22 @@ async function readGuardexFinishFile(
         }
         if (GUARDEX_TERMINAL_STATES.has(phase.state) || event.kind === 'guard-failure') {
           if (!recent) return null;
-          if (phase.state === 'finished') return phase;
-          return failure ?? { ...phase, state: 'failed' };
+          if (phase.state === 'finished') return withStageStates(phase);
+          return withStageStates(failure ?? { ...phase, state: 'failed' });
         }
         if (phase.stage === 'preflight' && phase.state === 'complete') failure = null;
+        if (phase.stage === 'finish') {
+          if (!latest) {
+            latest = phase;
+            updatedAt = phase.updatedAt;
+          }
+          continue;
+        }
         const previous = stages.get(phase.stage);
+        if (phase.stage === 'preflight' && latest && latest.index > phase.index && phase.state === 'running') {
+          updatedAt = phase.updatedAt;
+          continue;
+        }
         if (event.kind === 'heartbeat') {
           if (previous && previous.phase.state !== 'running') continue;
           heartbeatAt = time;
@@ -225,17 +245,17 @@ async function readGuardexFinishFile(
         // The writer may be appending the trailing JSON line while the HUD reads it.
       }
     }
-    if (failure || !alive || !latest) return failure;
+    if (failure || !alive || !latest) return failure && withStageStates(failure);
     // Preflight can settle while CI is still running. Show the live phase instead.
     const active = [...stages.values()].filter(({ phase }) =>
       phase.state === 'running' && (phase.stage !== 'preflight' || latest.index <= phase.index))
       .sort((a, b) => Date.parse(b.phase.updatedAt) - Date.parse(a.phase.updatedAt))[0];
-    if (!active) return { ...latest, updatedAt };
-    return {
+    if (!active) return withStageStates({ ...latest, updatedAt });
+    return withStageStates({
       ...active.phase,
       updatedAt,
       telemetry: { startedAt: active.startedAt, heartbeatAt, waitingFor: active.waitingFor },
-    };
+    });
   } catch {
     // Optional observability must remain fail-open for missing or unreadable files.
   }
