@@ -74,6 +74,23 @@ async function writeGuardexFinishEvents(cwd: string, runId: string, events: unkn
 }
 
 describe('readGuardexFinishState', () => {
+  it('does not show an unscoped run to a HUD missing its tmux server identity', async (t) => {
+    const saved = process.env;
+    process.env = { ...saved, OMX_TMUX_HUD_LEADER_PANE: '%7' };
+    delete process.env.TMUX;
+    delete process.env.TMUX_PANE;
+    t.after(() => { process.env = saved; });
+    await withTempRepo('omx-hud-guardex-unbound-owner-', async (cwd) => {
+      const runId = `finish-test-${process.pid}-12345678`;
+      await writeGuardexFinishEvents(cwd, runId, [
+        { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
+      ]);
+      assert.equal(await readGuardexFinishState(cwd), null);
+      delete process.env.OMX_TMUX_HUD_LEADER_PANE;
+      assert.equal((await readGuardexFinishState(cwd))?.stage, 'review');
+    });
+  });
+
   it('reads the latest non-pending phase from a live finish process', async () => {
     await withTempRepo('omx-hud-guardex-finish-', async (cwd) => {
       const runId = `finish-test-${process.pid}-12345678`;
