@@ -1,6 +1,7 @@
 import { describe, it, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { getHudRenderMaxLines, renderHud } from '../render.js';
+import type { GuardexFinishWithTelemetry } from '../state.js';
 import type { HudRenderContext } from '../types.js';
 import { setColorEnabled } from '../colors.js';
 
@@ -136,6 +137,27 @@ describe('renderHud – gitBranch', () => {
 // ── GitGuardex finish ─────────────────────────────────────────────────────────────
 
 describe('renderHud – GitGuardex finish', () => {
+  it('renders real per-stage marks and concurrent phases on the compact row', () => {
+    const ongoing = {
+      ...emptyCtx(),
+      guardexFinish: {
+        active: true as const, stage: 'autofix', state: 'running', index: 5, total: 8, label: 'Review autofix',
+        updatedAt: new Date().toISOString(),
+        stageStates: { prepare: 'complete', preflight: 'skipped', review: 'running', autofix: 'running' },
+      },
+    };
+    const render = (ctx: HudRenderContext & { guardexFinish: GuardexFinishWithTelemetry }, maxWidth: number) =>
+      stripSgr(renderHud(ctx, 'focused', { maxWidth, maxLines: 2 })).split('\n')[1];
+    assert.equal(render(ongoing, 70), 'GX 2/8  [●–○▶▶○○○]  Review + Autofix');
+    const narrow = render(ongoing, 27);
+    assert.match(narrow, /GX 2\/8/);
+    assert.ok(narrow.length <= 27);
+    assert.equal(render({
+      ...ongoing,
+      guardexFinish: { ...ongoing.guardexFinish, stage: 'finish', state: 'started', index: 0, stageStates: {} },
+    }, 70), 'GX 0/8  [○○○○○○○○]');
+  });
+
   it('prioritizes elapsed time, last heartbeat and the recorded wait reason over the track', () => {
     const ongoing = {
       ...emptyCtx(),

@@ -74,6 +74,21 @@ async function writeGuardexFinishEvents(cwd: string, runId: string, events: unkn
 }
 
 describe('readGuardexFinishState', () => {
+  it('shows 0/8 from the live finish start event', async () => {
+    await withTempRepo('omx-hud-guardex-start-', async (cwd) => {
+      const runId = `finish-test-${process.pid}-12345678`;
+      const timestamp = new Date().toISOString();
+      await writeGuardexFinishEvents(cwd, runId, [
+        { schemaVersion: 1, runId, timestamp, stage: 'finish', state: 'started', index: 0, total: 8, label: 'GX Finish' },
+        { schemaVersion: 1, runId, timestamp, stage: 'prepare', state: 'pending', index: 1, total: 8, label: 'Prepare' },
+      ]);
+      assert.deepEqual(await readGuardexFinishState(cwd), {
+        active: true, stage: 'finish', state: 'started', index: 0, total: 8, label: 'GX Finish',
+        updatedAt: timestamp, stageStates: {},
+      });
+    });
+  });
+
   it('reads the latest non-pending phase from a live finish process', async () => {
     await withTempRepo('omx-hud-guardex-finish-', async (cwd) => {
       const runId = `finish-test-${process.pid}-12345678`;
@@ -91,6 +106,7 @@ describe('readGuardexFinishState', () => {
         total: 8,
         label: 'AI review',
         updatedAt: timestamp,
+        stageStates: { review: 'running' },
         telemetry: { startedAt: Date.parse(timestamp), heartbeatAt: null, waitingFor: null },
       });
       assert.equal((await readAllState(cwd)).guardexFinish, null);
@@ -117,13 +133,16 @@ describe('readGuardexFinishState', () => {
         startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 2 via Codex',
       });
       const duringCi = [
+        event(-5200, { stage: 'preflight', index: 2, state: 'complete', label: 'Local preflight' }),
         review,
         event(-4000, { state: 'complete' }),
         event(-3000, { stage: 'ci', index: 6, label: 'CI checks', detail: 'waiting for required GitHub checks' }),
         event(-2500, { stage: 'preflight', index: 2, state: 'running', label: 'Local preflight' }),
       ];
       await writeGuardexFinishEvents(cwd, runId, duringCi);
-      assert.equal((await readGuardexFinishState(cwd))?.stage, 'ci');
+      const duringRevalidation = await readGuardexFinishState(cwd);
+      assert.equal(duringRevalidation?.stage, 'ci');
+      assert.deepEqual(duringRevalidation.stageStates, { preflight: 'complete', review: 'complete', ci: 'running' });
       await writeGuardexFinishEvents(cwd, runId, [
         ...duringCi, event(-2000, { stage: 'preflight', index: 2, state: 'complete', label: 'Local preflight' }),
       ]);
