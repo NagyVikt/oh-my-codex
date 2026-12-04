@@ -136,6 +136,39 @@ describe('renderHud – gitBranch', () => {
 // ── GitGuardex finish ─────────────────────────────────────────────────────────────
 
 describe('renderHud – GitGuardex finish', () => {
+  it('prioritizes elapsed time, last heartbeat and the recorded wait reason over the track', () => {
+    const ongoing = {
+      ...emptyCtx(),
+      guardexFinish: {
+        active: true as const, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review',
+        updatedAt: new Date(17000).toISOString(),
+        telemetry: { startedAt: 2000, heartbeatAt: 17000, waitingFor: 'round 1 via Codex' },
+      },
+    };
+    mock.method(Date, 'now', () => 20000);
+    const wide = stripSgr(renderHud(ongoing, 'focused', { maxWidth: 96 }));
+    assert.match(wide, /Elapsed 00:18 · heartbeat 00:03 ago · round 1 via Codex\n.*◆ Review/u);
+    const narrow = stripSgr(renderHud(ongoing, 'focused', { maxWidth: 44, maxLines: 3 }));
+    assert.match(narrow, /T 00:18 · HB 00:03 · round 1 via Codex/u);
+    assert.ok(narrow.split('\n').every(line => line.length <= 44));
+    const noHeartbeat = {
+      ...ongoing,
+      guardexFinish: { ...ongoing.guardexFinish, telemetry: { startedAt: 2000, heartbeatAt: null, waitingFor: null } },
+    };
+    assert.match(stripSgr(renderHud(noHeartbeat, 'focused', { maxWidth: 96 })),
+      /heartbeat not yet reported · wait reason not reported/u);
+    const ci = {
+      ...ongoing,
+      guardexFinish: {
+        ...ongoing.guardexFinish, stage: 'ci', index: 6, label: 'CI checks',
+        telemetry: { ...ongoing.guardexFinish.telemetry, waitingFor: 'waiting for required GitHub checks' },
+      },
+    };
+    const twoLines = stripSgr(renderHud(ci, 'focused', { maxWidth: 96, maxLines: 2 }));
+    assert.match(twoLines, /CI · waiting for GitHub checks/u);
+    assert.equal(twoLines.split('\n').length, 2);
+  });
+
   it('explains CI waiting without color and shortens it on narrow panels in every preset', () => {
     const ctx = {
       ...emptyCtx(),

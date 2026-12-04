@@ -86,6 +86,51 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
+describe('runWatchMode authority scheduling', () => {
+  it('renders new frames while authority is pending without starting another tick', async () => {
+    const pending = deferred();
+    const started = deferred();
+    const renderedAgain = deferred();
+    let timerTick: (() => void) | undefined;
+    let stop: (() => void) | undefined;
+    let authorityCalls = 0;
+    let frames = 0;
+    const watch = runWatchMode('/repo', WATCH_FLAGS, {
+      isTTY: true,
+      env: {},
+      readAllStateFn: async () => emptyCtx(),
+      renderHudFn: () => {
+        if (++frames === 2) renderedAgain.resolve();
+        return 'frame';
+      },
+      runAuthorityTickFn: async () => {
+        authorityCalls += 1;
+        started.resolve();
+        await pending.promise;
+      },
+      writeStdout: () => {},
+      writeStderr: () => {},
+      registerSigint: (handler) => { stop = handler; },
+      setIntervalFn: (handler) => {
+        timerTick = handler;
+        return ({}) as ReturnType<typeof setInterval>;
+      },
+      clearIntervalFn: () => {},
+    });
+
+    try {
+      await withTimeout(started.promise, 'authority should start');
+      timerTick?.();
+      await withTimeout(renderedAgain.promise, 'authority must not block repaint');
+      assert.equal(authorityCalls, 1);
+    } finally {
+      stop?.();
+      pending.resolve();
+      await watch;
+    }
+  });
+});
+
 describe('runWatchMode detached attachment gating (closes #3577)', () => {
   it('uses the layout projection to resize an owned HUD while detached', async () => {
     let sigintHandler: (() => void) | undefined;

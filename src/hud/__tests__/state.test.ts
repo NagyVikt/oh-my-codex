@@ -91,6 +91,7 @@ describe('readGuardexFinishState', () => {
         total: 8,
         label: 'AI review',
         updatedAt: timestamp,
+        telemetry: { startedAt: Date.parse(timestamp), heartbeatAt: null, waitingFor: null },
       });
       assert.equal((await readAllState(cwd)).guardexFinish, null);
       const enabledConfig = normalizeHudConfig({ guardex: { enabled: true } });
@@ -98,14 +99,77 @@ describe('readGuardexFinishState', () => {
     });
   });
 
-  it('hides a finish run after its terminal cleanup event', async () => {
-    await withTempRepo('omx-hud-guardex-finished-', async (cwd) => {
+  it('folds heartbeats and keeps the running CI phase when parallel preflight settles', async () => {
+    await withTempRepo('omx-hud-guardex-telemetry-', async (cwd) => {
       const runId = `finish-test-${process.pid}-12345678`;
+      const now = Date.now();
+      const event = (ms: number, extra: Record<string, unknown> = {}) => ({
+        schemaVersion: 1, runId, timestamp: new Date(now + ms).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review', ...extra,
+      });
+      const review = event(-5000, { kind: 'heartbeat', elapsedMs: 12000, detail: 'round 1 via Codex' });
+      await writeGuardexFinishEvents(cwd, runId, [review]);
+      assert.deepEqual((await readGuardexFinishState(cwd))?.telemetry, {
+        startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 1 via Codex',
+      });
+      await writeGuardexFinishEvents(cwd, runId, [review, event(-4500, { detail: 'round 2 via Codex' })]);
+      assert.deepEqual((await readGuardexFinishState(cwd))?.telemetry, {
+        startedAt: now - 17000, heartbeatAt: now - 5000, waitingFor: 'round 2 via Codex',
+      });
+      const duringCi = [
+        review,
+        event(-4000, { state: 'complete' }),
+        event(-3000, { stage: 'ci', index: 6, label: 'CI checks', detail: 'waiting for required GitHub checks' }),
+        event(-2500, { stage: 'preflight', index: 2, state: 'running', label: 'Local preflight' }),
+      ];
+      await writeGuardexFinishEvents(cwd, runId, duringCi);
+      assert.equal((await readGuardexFinishState(cwd))?.stage, 'ci');
       await writeGuardexFinishEvents(cwd, runId, [
-        { schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'cleanup', state: 'finished', index: 8, total: 8, label: 'Cleanup' },
+        ...duringCi, event(-2000, { stage: 'preflight', index: 2, state: 'complete', label: 'Local preflight' }),
       ]);
+      const ci = await readGuardexFinishState(cwd);
+      assert.equal(ci?.stage, 'ci');
+      assert.deepEqual(ci?.telemetry, {
+        startedAt: now - 3000, heartbeatAt: now - 5000, waitingFor: 'waiting for required GitHub checks',
+      });
+    });
+  });
 
-      assert.equal(await readGuardexFinishState(cwd), null);
+  it('shows a finished 8/8 briefly after the owning process exits', async () => {
+    await withTempRepo('omx-hud-guardex-finished-', async (cwd) => {
+      const owner = '-tmux-123-p4';
+      const runId = `finish-${Date.now().toString(36)}-2147483647-12345678${owner}`;
+      const event = {
+        schemaVersion: 1, runId, timestamp: new Date().toISOString(), stage: 'cleanup',
+        state: 'finished', index: 8, total: 8, label: 'Cleanup',
+      };
+      await writeGuardexFinishEvents(cwd, runId, [event]);
+      const state = await readGuardexFinishState(cwd, { tmuxOwner: owner });
+      assert.equal(state?.state, 'finished');
+      const ctx = { ...await readAllState(cwd), guardexFinish: state };
+      assert.match(stripSgr(renderHud(ctx, 'focused', { maxWidth: 50 })), /8\/8.*Finish complete/);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p5' }), null);
+
+      await writeGuardexFinishEvents(cwd, runId, [{ ...event, timestamp: new Date(Date.now() - 90_000).toISOString() }]);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: owner }), null);
+    });
+  });
+
+  it('selects only the live run owned by the HUD leader pane', async () => {
+    await withTempRepo('omx-hud-guardex-owner-', async (cwd) => {
+      const timestamp = new Date().toISOString();
+      const runId = (pane: string) => `finish-${Date.now().toString(36)}-${process.pid}-12345678-tmux-123-p${pane}`;
+      const ci = runId('4');
+      const review = runId('5');
+      await writeGuardexFinishEvents(cwd, ci, [
+        { schemaVersion: 1, runId: ci, timestamp, stage: 'ci', state: 'running', index: 6, total: 8, label: 'CI' },
+      ]);
+      await writeGuardexFinishEvents(cwd, review, [
+        { schemaVersion: 1, runId: review, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'Review' },
+      ]);
+      assert.equal((await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p4' }))?.stage, 'ci');
+      assert.equal((await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p5' }))?.stage, 'review');
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p6' }), null);
     });
   });
 
@@ -118,11 +182,25 @@ describe('readGuardexFinishState', () => {
       git('worktree', 'add', '--detach', linked);
       const runId = `finish-test-${process.pid}-12345678`;
       const timestamp = new Date().toISOString();
+      await mkdir(join(cwd, '.omx'), { recursive: true });
+      await writeFile(join(cwd, '.omx', 'hud-config.json'), JSON.stringify({ preset: 'full', guardex: { enabled: true } }));
       await writeGuardexFinishEvents(cwd, runId, [
-        { schemaVersion: 1, runId, timestamp, stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' },
+        { schemaVersion: 1, runId, timestamp, stage: 'ci', state: 'running', index: 6, total: 8, label: 'CI checks' },
       ]);
+      const inherited = await readHudConfig(linked);
+      assert.equal((await readAllState(linked, inherited)).guardexFinish?.stage, 'ci');
+      assert.equal(inherited.preset, normalizeHudConfig(null).preset);
+
+      const localRunId = `finish-test-${process.pid}-87654321`;
+      await writeGuardexFinishEvents(linked, localRunId, [{
+        schemaVersion: 1, runId: localRunId, timestamp: new Date(Date.parse(timestamp) - 30_000).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review',
+      }]);
 
       assert.equal((await readGuardexFinishState(linked))?.stage, 'review');
+
+      await writeFile(join(linked, '.omx', 'hud-config.json'), JSON.stringify({ guardex: { enabled: false } }));
+      assert.equal((await readAllState(linked, await readHudConfig(linked))).guardexFinish, null);
     });
   });
 
@@ -151,6 +229,33 @@ describe('readGuardexFinishState', () => {
     });
   });
 
+  it('renders recent preflight failures after exit, only in the owning pane', async () => {
+    await withTempRepo('omx-hud-guardex-preflight-failure-', async (cwd) => {
+      const owner = '-tmux-123-p4';
+      const runId = `finish-${Date.now().toString(36)}-2147483647-12345678${owner}`;
+      const failure = {
+        schemaVersion: 1, runId, timestamp: new Date().toISOString(),
+        stage: 'preflight', state: 'failed', index: 2, total: 8, label: 'Local preflight',
+        kind: 'preflight-test-summary',
+        failedTests: ['wires the Abide hook', 'fetches the package', 'reports missing Abide'],
+      };
+      await writeGuardexFinishEvents(cwd, runId, [
+        failure, { ...failure, kind: undefined, detail: 'preflight exited with status 1' },
+      ]);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: '-tmux-123-p5' }), null);
+      const state = await readGuardexFinishState(cwd, { tmuxOwner: owner });
+      assert.equal(state?.state, 'failed');
+      const ctx = { ...await readAllState(cwd), guardexFinish: state };
+      const rendered = stripSgr(renderHud(ctx, 'focused', { maxWidth: 50 }));
+      assert.match(rendered, /Preflight failed/i);
+      for (const testName of failure.failedTests) assert.ok(rendered.includes(testName), rendered);
+
+      failure.timestamp = new Date(Date.now() - 90_000).toISOString();
+      await writeGuardexFinishEvents(cwd, runId, [failure]);
+      assert.equal(await readGuardexFinishState(cwd, { tmuxOwner: owner }), null);
+    });
+  });
+
   it('bounds metadata reads when historical finish streams accumulate', async () => {
     await withTempRepo('omx-hud-guardex-bounded-', async (cwd) => {
       const timestamp = new Date().toISOString();
@@ -172,6 +277,34 @@ describe('readGuardexFinishState', () => {
 
       assert.equal(state?.stage, 'review');
       assert.equal(metadataReads, 32);
+    });
+  });
+
+  it('keeps a live run visible when dead run files fill the recent window and a file disappears', async () => {
+    await withTempRepo('omx-hud-guardex-race-', async (cwd) => {
+      const now = Date.now();
+      const live = `finish-${(now - 100).toString(36)}-${process.pid}-11111111`;
+      const removed = `finish-${now.toString(36)}-${process.pid}-22222222`;
+      const event = { schemaVersion: 1, timestamp: new Date(now).toISOString(),
+        stage: 'review', state: 'running', index: 4, total: 8, label: 'AI review' };
+      await writeGuardexFinishEvents(cwd, live, [{ ...event, runId: live }]);
+      await writeGuardexFinishEvents(cwd, removed, [{ ...event, runId: removed }]);
+      for (let index = 1; index <= 32; index += 1) {
+        const dead = `finish-${(now + index).toString(36)}-2147483647-33333333`;
+        await writeGuardexFinishEvents(cwd, dead, [{ ...event, runId: dead }]);
+      }
+
+      let metadataReads = 0;
+      const state = await readGuardexFinishState(cwd, {
+        tmuxOwner: null,
+        statFile: async path => {
+          metadataReads += 1;
+          if (path.endsWith(`${removed}.jsonl`)) await rm(path);
+          return stat(path);
+        },
+      });
+      assert.equal(state?.stage, 'review');
+      assert.equal(metadataReads, 10); // Two live candidates and at most eight exited ones.
     });
   });
 });

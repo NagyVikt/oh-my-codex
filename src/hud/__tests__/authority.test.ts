@@ -590,6 +590,30 @@ describe('runHudAuthorityTick', () => {
     }
   });
 
+  it('lets the parent event loop run while the authority child is active', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-hud-authority-async-'));
+    const ready = join(cwd, 'ready');
+    const release = join(cwd, 'release');
+    mkdirSync(join(cwd, 'dist', 'scripts'), { recursive: true });
+    writeFileSync(join(cwd, 'dist', 'scripts', 'notify-fallback-watcher.js'), `
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(ready)}, '');
+      const timer = setInterval(() => {
+        if (fs.existsSync(${JSON.stringify(release)})) clearInterval(timer);
+      }, 10);
+    `);
+    const timer = setInterval(() => {
+      if (existsSync(ready)) writeFileSync(release, '');
+    }, 10);
+    try {
+      await runHudAuthorityTick({ cwd, nodePath: process.execPath, packageRoot: cwd, timeoutMs: 3000 });
+      assert.equal(existsSync(release), true);
+    } finally {
+      clearInterval(timer);
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('surfaces authority child stderr on failure', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omx-hud-authority-failure-'));
     try {

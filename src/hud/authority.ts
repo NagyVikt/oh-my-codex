@@ -1,10 +1,13 @@
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { getPackageRoot } from '../utils/package.js';
 import { resolveOmxCliEntryPath } from '../utils/paths.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface RunHudAuthorityTickOptions {
   cwd: string;
@@ -76,27 +79,24 @@ async function defaultRunProcess(
     timeoutMs: number;
   },
 ): Promise<void> {
-  const result = spawnSync(nodePath, args, {
-    cwd: options.cwd,
-    env: options.env,
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: options.timeoutMs,
-    windowsHide: true,
-  });
-  if (result.status !== 0) {
-    const output = [result.error?.message, result.stderr, result.stdout]
-      .map((value) => value?.trim() ?? '')
-      .filter(Boolean)
-      .join('\n')
-      .trim();
-    const suffix = result.signal
-      ? `signal ${result.signal}`
-      : `status ${result.status ?? 'unknown'}`;
+  try {
+    const child = execFileAsync(nodePath, args, {
+      cwd: options.cwd,
+      env: options.env,
+      encoding: 'utf8',
+      timeout: options.timeoutMs,
+      windowsHide: true,
+    });
+    child.child.stdin?.end();
+    await child;
+  } catch (error) {
+    const result = error as Error & { code?: string | number; signal?: string; stdout?: string; stderr?: string };
+    const output = [result.stderr, result.stdout].map((value) => value?.trim()).filter(Boolean).join('\n');
+    const suffix = result.signal ? `signal ${result.signal}` : `status ${result.code ?? 'unknown'}`;
+    if (!result.signal && typeof result.code !== 'number') {
+      throw new Error(`hud authority tick failed: ${result.message}`, { cause: error });
+    }
     throw new Error(output ? `hud authority tick failed with ${suffix}: ${output}` : `hud authority tick failed with ${suffix}`);
-  }
-  if (result.error) {
-    throw new Error(`hud authority tick failed: ${result.error.message}`);
   }
 }
 

@@ -5,6 +5,7 @@
  */
 
 import type { HudRenderContext, HudPreset, NativeAgentForHud, TeamWorkerForHud } from './types.js';
+import type { GuardexFinishWithTelemetry } from './state.js';
 import { green, yellow, cyan, dim, bold, magenta, getRalphColor, isColorEnabled, RESET } from './colors.js';
 import { HUD_TMUX_HEIGHT_LINES, HUD_TMUX_MAX_HEIGHT_LINES, HUD_TMUX_ULTRAGOAL_HEIGHT_LINES } from './constants.js';
 
@@ -70,24 +71,54 @@ const GUARDEX_STAGES = [
   ['cleanup', 'Cleanup'],
 ] as const;
 
+function formatFinishAge(milliseconds: number): string {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const clock = `${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+  return hours ? `${hours}:${clock}` : clock;
+}
+
+function renderFinishTelemetry(telemetry: GuardexFinishWithTelemetry['telemetry'], width: number): string | null {
+  if (!telemetry) return null;
+  const { startedAt, heartbeatAt } = telemetry;
+  const now = Date.now();
+  const elapsed = formatFinishAge(now - startedAt);
+  const heartbeat = heartbeatAt === null ? null : formatFinishAge(now - heartbeatAt);
+  const waitingFor = sanitizeDynamicText(telemetry.waitingFor ?? '')
+    .replace(/[\u202a-\u202e\u2066-\u2069]/g, '').trim();
+  const times = width >= 64
+    ? `Elapsed ${elapsed} · heartbeat ${heartbeat === null ? 'not yet reported' : `${heartbeat} ago`}`
+    : `T ${elapsed} · HB ${heartbeat ?? '—'}`;
+  return `  ${dim(times)} · ${waitingFor || (width >= 64 ? 'wait reason not reported' : 'wait unknown')}`;
+}
+
 function renderGuardexFinish(
   ctx: HudRenderContext, width: number,
-): { row: string; expanded: string[] | null } | null {
+): { row: string; expanded: string[] | null; telemetry: string | null } | null {
   if (!ctx.guardexFinish?.active) return null;
-  const { index, total, state } = ctx.guardexFinish;
+  const finish: GuardexFinishWithTelemetry = ctx.guardexFinish;
+  const { index, total, state } = finish;
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index <= 0 || total <= 0 || index > total) return null;
   const stage = sanitizeDynamicText(ctx.guardexFinish.stage).slice(0, 40);
   if (!stage) return null;
   const position = `${index}/${total}`;
+  const telemetry = renderFinishTelemetry(finish.telemetry, width);
   const ciWaiting = stage === 'ci' && state === 'running';
   const animates = state === 'running' && (stage === 'review' || stage === 'autofix');
   const frame = animates
     ? ` ${GUARDEX_SPINNER_FRAMES[Math.floor(Date.now() / GUARDEX_SPINNER_FRAME_MS) % GUARDEX_SPINNER_FRAMES.length]}`
     : '';
   const label = sanitizeDynamicText(ctx.guardexFinish.label).slice(0, 80) || stage;
-  const details = label + frame + (state === 'skipped' ? ' · skipped' : '');
+  if (finish.testFailure) {
+    const status = yellow('Preflight failed');
+    return { row: `${bold('GX Finish')} · ${position} · ${status}`, expanded: null, telemetry: null };
+  }
+  const details = state === 'finished' ? 'Finish complete'
+    : state === 'failed' ? `${label} failed`
+    : label + frame + (state === 'skipped' ? ' · skipped' : '');
   const status = ciWaiting ? 'CI · waiting for GitHub checks' : details;
-  const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${yellow(status)}`;
+  const statusColor = state === 'finished' ? green : yellow;
+  const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${statusColor(status)}`;
   let expanded: string[] | null = null;
   if (total === GUARDEX_STAGES.length && GUARDEX_STAGES[index - 1]?.[0] === stage
       && visibleLength(banner) <= width) {
@@ -100,11 +131,11 @@ function renderGuardexFinish(
   if (total <= GUARDEX_TRACK_MAX_STEPS) {
     const track = dim('─'.repeat(index - 1)) + cyan('◆') + dim('─'.repeat(total - index));
     const row = `${banner}  ${track}`;
-    if (visibleLength(row) <= width) return { row, expanded };
+    if (visibleLength(row) <= width) return { row, expanded, telemetry };
   }
   const prefix = `${bold('GX Finish')} · ${position} · `;
   const compactStatus = ciWaiting && visibleLength(prefix) + status.length > width ? 'CI: wait' : status;
-  return { row: prefix + yellow(compactStatus), expanded };
+  return { row: prefix + statusColor(compactStatus), expanded, telemetry };
 }
 
 function renderRalph(ctx: HudRenderContext): string | null {
@@ -237,7 +268,8 @@ function truncateDynamicText(value: string, maxLength: number): string {
 
 export function getHudRenderMaxLines(ctx: Pick<HudRenderContext, 'ultragoal' | 'team' | 'nativeAgents' | 'guardexFinish'>): number {
   const summaryLines = ctx.ultragoal?.active ? HUD_TMUX_ULTRAGOAL_HEIGHT_LINES : HUD_TMUX_HEIGHT_LINES;
-  return summaryLines + Number(Boolean(ctx.guardexFinish?.active))
+  const finish: GuardexFinishWithTelemetry | null | undefined = ctx.guardexFinish;
+  return summaryLines + (finish?.active ? 1 + (finish.testFailure?.tests.length ?? Number(Boolean(finish.telemetry))) : 0)
     + (ctx.team?.active ? ctx.team.workers?.length ?? 0 : 0) + (ctx.nativeAgents?.length ?? 0);
 }
 
@@ -623,17 +655,32 @@ export function renderHud(
   const finish = renderGuardexFinish(ctx, renderOptions.maxLines > 1 ? width : 0);
   const finishRow = renderOptions.maxLines > 1 ? finish?.row : null;
   if (finish && !finishRow) parts.unshift(finish.row);
-  const headerBudget = Math.max(1, renderOptions.maxLines - rosterCount - Number(Boolean(finishRow)));
+  const telemetry = finishRow ? finish?.telemetry : null;
+  const failure = (ctx.guardexFinish as GuardexFinishWithTelemetry | null | undefined)?.testFailure;
+  const headerBudget = Math.max(1, renderOptions.maxLines - rosterCount
+    - Number(Boolean(finishRow)) - (failure?.tests.length ?? Number(Boolean(telemetry))));
   const header = wrapHudParts(label, parts.length ? parts : [dim('No active modes.')], {
     ...renderOptions,
     maxLines: headerBudget,
   });
   const clipRow = (row: string) => visibleLength(row) > width ? `${sliceAnsiVisible(row, 0, width - 1)}…` : row;
   const expanded = finish?.expanded;
-  // Spend a spare line only after the OMX summary and the entire agent roster fit.
-  const finishRows = expanded && countRenderedHudLines(header) + expanded.length + rosterCount <= renderOptions.maxLines
-    ? expanded : finishRow ? [clipRow(finishRow)] : [];
-  const summary = [header, ...finishRows].join('\n');
+  // Keep the live telemetry ahead of the decorative track when space is limited.
+  const finishBudget = renderOptions.maxLines - countRenderedHudLines(header) - (failure ? 0 : rosterCount);
+  const finishRows = finishRow
+    ? expanded && finishBudget >= expanded.length + Number(Boolean(telemetry)) ? expanded : [finishRow]
+    : [];
+  if (telemetry && finishRow && finishBudget >= 2) finishRows.splice(1, 0, telemetry);
+  if (failure && finishRow && finishBudget >= 2) {
+    const visibleTests = failure.tests.slice(0, finishBudget - 1);
+    const hidden = failure.omitted + failure.tests.length - visibleTests.length;
+    for (const [index, test] of visibleTests.entries()) {
+      const suffix = index === visibleTests.length - 1 && hidden ? ` (+${hidden} more)` : '';
+      const prefix = index === 0 ? 'Failed tests: ' : '  · ';
+      finishRows.push(prefix + sanitizeDynamicText(test) + suffix);
+    }
+  }
+  const summary = [header, ...finishRows.map(clipRow)].join('\n');
   if (rosterCount === 0) return summary;
   const availableRows = renderOptions.maxLines - countRenderedHudLines(summary);
   const overflow = rosterCount > availableRows;
