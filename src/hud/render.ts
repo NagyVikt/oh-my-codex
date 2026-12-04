@@ -113,9 +113,12 @@ function renderGuardexFinish(
     const status = yellow('Preflight failed');
     return { row: `${bold('GX Finish')} · ${position} · ${status}`, expanded: null, telemetry: null };
   }
-  const details = label + frame + (state === 'skipped' ? ' · skipped' : '');
+  const details = state === 'finished' ? 'Finish complete'
+    : state === 'failed' ? `${label} failed`
+    : label + frame + (state === 'skipped' ? ' · skipped' : '');
   const status = ciWaiting ? 'CI · waiting for GitHub checks' : details;
-  const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${yellow(status)}`;
+  const statusColor = state === 'finished' ? green : yellow;
+  const banner = `${cyan('▌')} ${bold('GITGUARDEX FINISH')}  ${position}  ${statusColor(status)}`;
   let expanded: string[] | null = null;
   if (total === GUARDEX_STAGES.length && GUARDEX_STAGES[index - 1]?.[0] === stage
       && visibleLength(banner) <= width) {
@@ -132,7 +135,7 @@ function renderGuardexFinish(
   }
   const prefix = `${bold('GX Finish')} · ${position} · `;
   const compactStatus = ciWaiting && visibleLength(prefix) + status.length > width ? 'CI: wait' : status;
-  return { row: prefix + yellow(compactStatus), expanded, telemetry };
+  return { row: prefix + statusColor(compactStatus), expanded, telemetry };
 }
 
 function renderRalph(ctx: HudRenderContext): string | null {
