@@ -46,6 +46,7 @@ import type {
   GuardexFinishStateForHud,
 } from './types.js';
 import { DEFAULT_HUD_CONFIG } from './types.js';
+import { OMX_TMUX_HUD_LEADER_PANE_ENV, parseCanonicalTmuxPaneId } from './tmux.js';
 
 async function readJsonFile<T>(path: string): Promise<T | null> {
   try {
@@ -256,13 +257,14 @@ export async function readGuardexFinishState(
   cwd: string,
   dependencies: GuardexFinishStateDependencies = {},
 ): Promise<GuardexFinishWithTelemetry | null> {
-  const server = process.env.TMUX?.match(/,([1-9]\d*),\d+$/)?.[1];
+  const { TMUX, TMUX_PANE } = process.env;
+  const leader = process.env[OMX_TMUX_HUD_LEADER_PANE_ENV];
+  const server = TMUX?.match(/,([1-9]\d*),\d+$/)?.[1];
   // The HUD runs in a separate tmux pane; its leader owns the finish stream.
-  const pane = (process.env.OMX_TMUX_HUD_LEADER_PANE ?? process.env.TMUX_PANE)
-    ?.match(/^%(0|[1-9]\d*)$/)?.[1];
+  const pane = parseCanonicalTmuxPaneId(leader ?? TMUX_PANE);
   const owner = dependencies.tmuxOwner !== undefined ? dependencies.tmuxOwner
-    : server && pane ? `-tmux-${server}-p${pane}` : null;
-  if (dependencies.tmuxOwner === undefined && process.env.TMUX && owner === null) return null;
+    : server && pane ? `-tmux-${server}-p${pane.slice(1)}` : null;
+  if (dependencies.tmuxOwner === undefined && (TMUX || TMUX_PANE || leader) && owner === null) return null;
   // Newer GitGuardex versions keep a shared stream in the primary checkout.
   // Keep local worktree streams readable for older versions and fallbacks.
   const roots = guardexCheckoutRoots(cwd);
